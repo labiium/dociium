@@ -5,7 +5,8 @@
 
 pub use crate::server::{
     CrateInfoParams, GetImplementationParams, GetItemDocParams, ListImplsForTypeParams,
-    ListTraitImplsParams, RustDocsMcpServer, SearchCratesParams, SearchSymbolsParams,
+    ListTraitImplsParams, ReadLanguage, ReadParams, ReadTarget, RustDocsMcpServer,
+    SearchCratesParams, SearchLanguage, SearchParams, SearchSymbolsParams, SearchTarget,
     SemanticSearchParams, SourceSnippetParams, ToolConfig,
 };
 

@@ -350,7 +350,8 @@ fn resolve_cache_dir(cli: &Cli) -> PathBuf {
     PathBuf::from(".").join(".dociium-cache")
 }
 
-fn build_tool_config(
+#[derive(Debug, Clone, Copy)]
+struct ToolConfigFlags {
     rust_only: bool,
     python_only: bool,
     node_only: bool,
@@ -358,9 +359,11 @@ fn build_tool_config(
     no_python: bool,
     no_node: bool,
     no_cache: bool,
-) -> Result<ToolConfig> {
+}
+
+fn build_tool_config(flags: ToolConfigFlags) -> Result<ToolConfig> {
     // Check for conflicting flags
-    let exclusive_count = [rust_only, python_only, node_only]
+    let exclusive_count = [flags.rust_only, flags.python_only, flags.node_only]
         .iter()
         .filter(|&&x| x)
         .count();
@@ -372,18 +375,23 @@ fn build_tool_config(
     }
 
     // Build config based on flags
-    let mut config = if rust_only {
+    let mut config = if flags.rust_only {
         ToolConfig::rust_only()
-    } else if python_only {
+    } else if flags.python_only {
         ToolConfig::python_only()
-    } else if node_only {
+    } else if flags.node_only {
         ToolConfig::node_only()
     } else {
         ToolConfig::all()
     };
 
-    // Apply disablement flags
-    config = config.apply_disables(no_rust, no_python, no_node, no_cache);
+    // Apply disablement flags.
+    config = config.apply_disables(
+        flags.no_rust,
+        flags.no_python,
+        flags.no_node,
+        flags.no_cache,
+    );
 
     // Validate that at least one tool category is enabled
     config.validate()?;
@@ -445,7 +453,7 @@ async fn main() -> Result<()> {
             no_node,
             no_cache,
         } => {
-            let config = build_tool_config(
+            let config = build_tool_config(ToolConfigFlags {
                 rust_only,
                 python_only,
                 node_only,
@@ -453,7 +461,7 @@ async fn main() -> Result<()> {
                 no_python,
                 no_node,
                 no_cache,
-            )?;
+            })?;
             run_stdio_server(&cache_dir, config).await
         }
         Commands::Http {
@@ -469,7 +477,7 @@ async fn main() -> Result<()> {
             no_node,
             no_cache,
         } => {
-            let config = build_tool_config(
+            let config = build_tool_config(ToolConfigFlags {
                 rust_only,
                 python_only,
                 node_only,
@@ -477,7 +485,7 @@ async fn main() -> Result<()> {
                 no_python,
                 no_node,
                 no_cache,
-            )?;
+            })?;
             run_http_server(&cache_dir, &listen, &path, stateless, keep_alive, config).await
         }
         Commands::PrintCacheDir => {

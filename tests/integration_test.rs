@@ -6,7 +6,8 @@ use anyhow::Result;
 use dociium::doc_engine::types::ImportResolutionParams;
 use dociium::{
     CrateInfoParams, GetImplementationParams, GetItemDocParams, ListImplsForTypeParams,
-    ListTraitImplsParams, RustDocsMcpServer, SearchCratesParams, SearchSymbolsParams,
+    ListTraitImplsParams, ReadLanguage, ReadParams, ReadTarget, RustDocsMcpServer,
+    SearchCratesParams, SearchLanguage, SearchParams, SearchSymbolsParams, SearchTarget,
     SourceSnippetParams, ToolConfig,
 };
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, ServerHandler};
@@ -287,13 +288,14 @@ async fn test_server_creation_and_info() {
 
     // Should be able to get server info
     let info = server.get_info();
-    assert_eq!(info.server_info.name, "rust-docs-mcp-server");
+    assert_eq!(info.server_info.name, "dociium");
     assert!(!info.server_info.version.is_empty());
     assert!(info.capabilities.tools.is_some());
 
     let instructions = info.instructions.unwrap();
     assert!(instructions.contains("Rust"));
-    assert!(instructions.contains("Documentation"));
+    assert!(instructions.contains("Python"));
+    assert!(instructions.contains("Node"));
 }
 
 #[tokio::test]
@@ -540,6 +542,132 @@ async fn test_get_implementation_tool_available() {
     let response = server.get_implementation(params).await;
     // We expect this to fail, but it proves the tool is registered
     assert!(response.is_err());
+}
+
+#[tokio::test]
+async fn test_search_router_validates_scoped_targets() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+
+    let response = server
+        .search(Parameters(SearchParams {
+            query: "spawn".to_string(),
+            language: Some(SearchLanguage::Rust),
+            target: Some(SearchTarget::Symbols),
+            package: None,
+            kinds: None,
+            version: None,
+            limit: Some(5),
+            context_path: None,
+        }))
+        .await;
+
+    assert!(response.is_err(), "symbols search should require package");
+}
+
+#[tokio::test]
+async fn test_search_router_crates_happy_path() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+
+    let response = server
+        .search(Parameters(SearchParams {
+            query: "serde".to_string(),
+            language: Some(SearchLanguage::Rust),
+            target: Some(SearchTarget::Crates),
+            package: None,
+            kinds: None,
+            version: None,
+            limit: Some(1),
+            context_path: None,
+        }))
+        .await;
+
+    assert!(response.is_ok());
+    assert!(is_successful(&response.unwrap()));
+}
+
+#[tokio::test]
+async fn test_read_router_validates_target_params() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+
+    let missing_package = server
+        .read(Parameters(ReadParams {
+            target: ReadTarget::Implementation,
+            path: "api.py#get".to_string(),
+            language: Some(ReadLanguage::Python),
+            package: None,
+            version: None,
+            method: None,
+            context_path: None,
+            context_lines: None,
+            import_line: None,
+            code_block: None,
+            include_private: None,
+        }))
+        .await;
+    assert!(
+        missing_package.is_err(),
+        "implementation should require package"
+    );
+
+    let missing_language = server
+        .read(Parameters(ReadParams {
+            target: ReadTarget::Imports,
+            path: "use std::collections::HashMap;".to_string(),
+            language: None,
+            package: Some("std".to_string()),
+            version: None,
+            method: None,
+            context_path: None,
+            context_lines: None,
+            import_line: None,
+            code_block: None,
+            include_private: None,
+        }))
+        .await;
+    assert!(missing_language.is_err(), "imports should require language");
+}
+
+#[tokio::test]
+async fn test_read_router_crate_info_happy_path() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+
+    let response = server
+        .read(Parameters(ReadParams {
+            target: ReadTarget::CrateInfo,
+            path: "serde".to_string(),
+            language: Some(ReadLanguage::Rust),
+            package: None,
+            version: None,
+            method: None,
+            context_path: None,
+            context_lines: None,
+            import_line: None,
+            code_block: None,
+            include_private: None,
+        }))
+        .await;
+
+    assert!(response.is_ok());
+    assert!(is_successful(&response.unwrap()));
+}
+
+#[test]
+fn test_search_read_reject_legacy_target_aliases_at_schema_boundary() {
+    let legacy_search = serde_json::json!({
+        "query": "retry",
+        "target": "semantic_search",
+        "package": "requests"
+    });
+    assert!(serde_json::from_value::<SearchParams>(legacy_search).is_err());
+
+    for legacy_target in ["source_snippet", "resolve_imports", "impl", "metadata"] {
+        let legacy_read = serde_json::json!({
+            "target": legacy_target,
+            "path": "x",
+            "package": "pkg"
+        });
+        assert!(serde_json::from_value::<ReadParams>(legacy_read).is_err());
+    }
 }
 
 #[tokio::test]

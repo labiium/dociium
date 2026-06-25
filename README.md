@@ -74,38 +74,32 @@ dociium cache-stats
 
 ---
 
-## 🧰 Available Tools
+## 🧰 MCP Tool Surface
 
-### Rust Documentation
-
-| Tool | Description | Example |
-|------|-------------|---------|
-| `search_crates` | Search crates.io | `dociium search-crates "async runtime"` |
-| `crate_info` | Get crate metadata | `dociium crate-info tokio` |
-| `get_item_doc` | Fetch item docs from docs.rs | `dociium get-item-doc tokio "sync::Mutex"` |
-| `list_trait_impls` | List implementations of a trait | `dociium list-trait-impls serde "Serialize"` |
-| `list_impls_for_type` | List traits for a type | `dociium list-impls-for-type std "Vec"` |
-| `search_symbols` | Search symbols in a crate | `dociium search-symbols tokio "spawn"` |
-| `source_snippet` | Get source code (placeholder) | `dociium source-snippet tokio "sync::Mutex"` |
-
-### Python & Node.js
+Dociium exposes exactly two MCP tools so agent context is spent on the
+documentation workflow instead of a long list of language-specific helpers.
+Direct CLI subcommands remain available for manual use.
 
 | Tool | Description | Example |
 |------|-------------|---------|
-| `semantic_search` | Natural language search | `dociium semantic-search requests "retry failed requests"` |
-| `get_implementation` | Get source code | `dociium get-implementation -l python requests "api.py#get"` |
-| `list_class_methods` | List all methods of a class | `dociium list-class-methods flask "app.py#Flask"` |
-| `get_class_method` | Get specific method | `dociium get-class-method flask "app.py#Flask" route` |
-| `search_package_code` | Regex code search | `dociium search-package-code -l python flask "async def"` |
+| `search` | Search crates, symbols, code, trait impls, or type impls | MCP |
+| `read` | Fetch docs, source, implementations, imports, class methods, or metadata | MCP |
 
-### Multi-Language
+`search` targets: `crates`, `symbols`, `code`, `trait_impls`, `impls_for_type`.
 
-| Tool | Description | Example |
-|------|-------------|---------|
-| `resolve_imports` | Resolve import statements | Via MCP JSON-RPC |
-| `cache_stats` | Get cache metrics | `dociium cache-stats` |
-| `clear_cache` | Clear cache | `dociium clear-cache` |
-| `cleanup_cache` | Remove expired entries | `dociium cleanup-cache` |
+`read` targets: `item_doc`, `source`, `implementation`, `imports`, `class_methods`, `class_method`, `crate_info`.
+
+Default routing is part of the contract:
+- `search` defaults to `code` when `language` is `python`
+- `search` defaults to `symbols` when `package` is set
+- `search` defaults to `crates` otherwise
+- `read` target `source` defaults to `rust`
+- `read` target `implementation`, `class_methods`, and `class_method` default to `python`
+- `read` target `crate_info` uses `package` when provided, otherwise `path`
+
+Specialized language operations are routed through those two tools. For
+example, Python semantic search is `search` with target `code`, and Rust item
+documentation is `read` with target `item_doc`.
 
 ---
 
@@ -128,10 +122,11 @@ dociium semantic-search requests "create session with retry logic"
 {
   "method": "tools/call",
   "params": {
-    "name": "semantic_search",
+    "name": "search",
     "arguments": {
       "language": "python",
-      "package_name": "requests",
+      "target": "code",
+      "package": "requests",
       "query": "send authenticated http request",
       "limit": 5
     }
@@ -290,14 +285,14 @@ export DOC_NODE_PACKAGE_PATH_express=/custom/path/to/express
 Run as HTTP server instead of stdio:
 
 ```bash
-dociium http --http-listen 127.0.0.1:7777
+dociium http --listen 127.0.0.1:7777
 ```
 
 Options:
-- `--http-listen <addr:port>`: Bind address (required)
-- `--http-path <path>`: Endpoint prefix (default `/mcp`)
-- `--http-keep-alive-secs <n>`: SSE ping interval (default 30, 0=disabled)
-- `--http-stateless`: Disable per-session state
+- `--listen <addr:port>`: Bind address (default `127.0.0.1:8080`)
+- `--path <path>`: Endpoint prefix (default `/mcp`)
+- `--keep-alive <n>`: SSE ping interval in seconds (0=disabled)
+- `--stateless`: Disable per-session state
 
 ---
 
@@ -369,7 +364,7 @@ cargo build --release
 ./target/release/dociium stdio
 
 # Run as HTTP server
-./target/release/dociium http --http-listen 127.0.0.1:7777
+./target/release/dociium http --listen 127.0.0.1:7777
 
 # Direct CLI usage
 ./target/release/dociium search-crates tokio
@@ -391,7 +386,7 @@ Contributions welcome! Please:
 
 1. Open an issue describing the enhancement or fix
 2. Include tests (integration and/or unit)
-3. Maintain backward compatibility for MCP tool schemas
+3. Keep MCP schemas small and well documented
 4. Run `cargo clippy` and `cargo fmt` before submitting
 
 ---

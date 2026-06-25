@@ -16,6 +16,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// The complete MCP tool surface exposed to agents.
+const DEFAULT_ADVERTISED_TOOLS: &[&str] = &["search", "read"];
+
 /// Configuration for selective tool enablement
 #[derive(Debug, Clone)]
 pub struct ToolConfig {
@@ -95,12 +98,25 @@ impl ToolConfig {
 
     /// Validate that at least one category is enabled
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !self.rust_enabled && !self.python_enabled && !self.node_enabled && !self.cache_enabled {
+        if !self.rust_enabled && !self.python_enabled && !self.node_enabled {
             return Err(anyhow::anyhow!(
-                "At least one tool category must be enabled"
+                "At least one language tool category must be enabled"
             ));
         }
         Ok(())
+    }
+
+    fn is_advertised(&self, tool_name: &str) -> bool {
+        DEFAULT_ADVERTISED_TOOLS.contains(&tool_name)
+    }
+
+    fn allows_language(&self, language: &str) -> bool {
+        match language.trim().to_lowercase().as_str() {
+            "rust" => self.rust_enabled,
+            "python" => self.python_enabled,
+            "node" | "nodejs" | "javascript" | "typescript" => self.node_enabled,
+            _ => self.rust_enabled || self.python_enabled || self.node_enabled,
+        }
     }
 }
 
@@ -138,6 +154,134 @@ impl RustDocsMcpServer {
 }
 
 // Parameter structures for each tool
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchLanguage {
+    Rust,
+    Python,
+}
+
+impl SearchLanguage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadLanguage {
+    Rust,
+    Python,
+    Node,
+}
+
+impl ReadLanguage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Node => "node",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchTarget {
+    Crates,
+    Symbols,
+    Code,
+    TraitImpls,
+    ImplsForType,
+}
+
+impl SearchTarget {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Crates => "crates",
+            Self::Symbols => "symbols",
+            Self::Code => "code",
+            Self::TraitImpls => "trait_impls",
+            Self::ImplsForType => "impls_for_type",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadTarget {
+    ItemDoc,
+    Source,
+    Implementation,
+    Imports,
+    ClassMethods,
+    ClassMethod,
+    CrateInfo,
+}
+
+impl ReadTarget {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ItemDoc => "item_doc",
+            Self::Source => "source",
+            Self::Implementation => "implementation",
+            Self::Imports => "imports",
+            Self::ClassMethods => "class_methods",
+            Self::ClassMethod => "class_method",
+            Self::CrateInfo => "crate_info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SearchParams {
+    /// Search text. For trait_impls this is the trait path; for impls_for_type this is the type path.
+    pub query: String,
+    /// Optional language hint: rust or python. Node currently supports read targets, not search targets.
+    pub language: Option<SearchLanguage>,
+    /// Search mode: crates, symbols, code, trait_impls, or impls_for_type. Defaults to crates unless language=python or package is set.
+    pub target: Option<SearchTarget>,
+    /// Optional crate/package scope. Required for symbols, code, trait_impls, and impls_for_type.
+    pub package: Option<String>,
+    /// Optional Rust symbol kind filters for target=symbols.
+    pub kinds: Option<Vec<String>>,
+    /// Optional Rust crate version for Rust scoped searches.
+    pub version: Option<String>,
+    /// Maximum results. Defaults are target-specific.
+    pub limit: Option<u32>,
+    /// Optional project root for local Python package indexing.
+    pub context_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ReadParams {
+    /// Read mode: item_doc, source, implementation, imports, class_methods, class_method, or crate_info.
+    pub target: ReadTarget,
+    /// Item path, import line, class path, or crate name for crate_info.
+    pub path: String,
+    /// Optional language hint: rust, python, or node.
+    pub language: Option<ReadLanguage>,
+    /// Optional crate/package scope. Required for item/source/implementation/import/class targets.
+    pub package: Option<String>,
+    /// Optional Rust crate version for Rust documentation/source targets.
+    pub version: Option<String>,
+    /// Method name for target=class_method.
+    pub method: Option<String>,
+    /// Optional project root for local Python/Node package resolution.
+    pub context_path: Option<String>,
+    /// Rust source snippet context lines for target=source.
+    pub context_lines: Option<u32>,
+    /// Optional import line for target=imports; defaults to path when code_block is absent.
+    pub import_line: Option<String>,
+    /// Optional code block for target=imports.
+    pub code_block: Option<String>,
+    /// Include private Python class methods for target=class_methods.
+    pub include_private: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchCratesParams {
     pub query: String,
@@ -180,20 +324,13 @@ pub struct SourceSnippetParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GetImplementationParams {
-    /// The language of the package ("python" or "node").
+    /// Language of the package: "python" or "node".
     pub language: String,
-    /// The name of the package as known to its package manager (e.g., "curly", "express").
+    /// Package name as known to its package manager.
     pub package_name: String,
-    /// Path to the item RELATIVE TO PACKAGE ROOT, format: "path/to/file#item_name".
-    ///
-    /// IMPORTANT: Do NOT include the package name as a prefix.
-    ///
-    /// Examples (assuming package "requests"):
-    /// - ✅ CORRECT: "sessions.py#Session"
-    /// - ✅ CORRECT: "api.py#get"
-    /// - ❌ WRONG: "requests/sessions.py#Session"
+    /// Item path relative to package root: "path/to/file#item_name".
     pub item_path: String,
-    /// Optional path to a project/environment to search within (especially for Node.js). Defaults to current dir.
+    /// Optional project/environment path; defaults to current dir.
     pub context_path: Option<String>,
 }
 
@@ -208,15 +345,15 @@ pub struct SearchSymbolsParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SemanticSearchParams {
-    /// Language to search (currently supports "python")
+    /// Language to search; currently "python".
     pub language: String,
-    /// Package or module name to search within
+    /// Package or module name to search.
     pub package_name: String,
-    /// Natural-language query describing the desired functionality
+    /// Natural-language query.
     pub query: String,
-    /// Optional maximum number of results (defaults to 10, max 50)
+    /// Maximum results; defaults to 10, max 50.
     pub limit: Option<u32>,
-    /// Optional project root to prefer when resolving local packages
+    /// Optional project root for local package resolution.
     pub context_path: Option<String>,
 }
 
@@ -410,20 +547,332 @@ fn validate_python_item_path(item_path: &str, package_name: &str) -> Result<(), 
     Ok(())
 }
 
+fn category_disabled_error(category: &str, enable_hint: &str) -> ErrorData {
+    ErrorData::invalid_request(
+        format!("{category} tools are disabled. To enable, start the server {enable_hint}."),
+        None,
+    )
+}
+
+fn to_tool_result<T: Serialize>(value: &T, label: &str) -> Result<CallToolResult, ErrorData> {
+    let json_value = serde_json::to_value(value).map_err(|e| {
+        ErrorData::internal_error(format!("Failed to serialize {label}: {e}"), None)
+    })?;
+    Ok(CallToolResult::structured(json_value))
+}
+
+fn parse_python_item_path(item_path: &str) -> Result<(&str, &str), ErrorData> {
+    item_path.split_once('#').ok_or_else(|| {
+        ErrorData::invalid_params("item_path must be in format 'path/to/file#ClassName'", None)
+    })
+}
+
+fn required_param<'a>(
+    value: &'a Option<String>,
+    name: &str,
+    target: &str,
+) -> Result<&'a str, ErrorData> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("docs target '{target}' requires parameter '{name}'"),
+                None,
+            )
+        })
+}
+
 #[tool_router]
 impl RustDocsMcpServer {
+    fn ensure_rust_enabled(&self) -> Result<(), ErrorData> {
+        if self.config.rust_enabled {
+            Ok(())
+        } else {
+            Err(category_disabled_error(
+                "Rust",
+                "without the --no-rust flag (or use --rust-only for Rust-only mode)",
+            ))
+        }
+    }
+
+    fn ensure_python_enabled(&self) -> Result<(), ErrorData> {
+        if self.config.python_enabled {
+            Ok(())
+        } else {
+            Err(category_disabled_error(
+                "Python",
+                "without the --no-python flag (or use --python-only for Python-only mode)",
+            ))
+        }
+    }
+
+    fn ensure_cache_enabled(&self) -> Result<(), ErrorData> {
+        if self.config.cache_enabled {
+            Ok(())
+        } else {
+            Err(category_disabled_error(
+                "Cache management",
+                "without the --no-cache flag",
+            ))
+        }
+    }
+
+    fn ensure_language_enabled(&self, language: &str) -> Result<(), ErrorData> {
+        if self.config.allows_language(language) {
+            Ok(())
+        } else {
+            Err(category_disabled_error(
+                language.trim(),
+                "with that language category enabled",
+            ))
+        }
+    }
+
+    /// Search documentation/code across languages.
+    #[tool(
+        description = "Search documentation and code. Targets: crates (Rust crate discovery), symbols (Rust item search within package), code (Python semantic code search), trait_impls (Rust implementors of a trait), impls_for_type (Rust traits implemented for a type). Node packages are currently read-only; use read when you already know the item path."
+    )]
+    pub async fn search(
+        &self,
+        params: Parameters<SearchParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let SearchParams {
+            query,
+            language,
+            target,
+            package,
+            kinds,
+            version,
+            limit,
+            context_path,
+        } = params.0;
+
+        let has_package = package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let default_target = match language {
+            Some(SearchLanguage::Python) => SearchTarget::Code,
+            Some(SearchLanguage::Rust) | None => {
+                if has_package {
+                    SearchTarget::Symbols
+                } else {
+                    SearchTarget::Crates
+                }
+            }
+        };
+        let target = target.unwrap_or(default_target);
+
+        match target {
+            SearchTarget::Crates => {
+                self.search_crates(Parameters(SearchCratesParams { query, limit }))
+                    .await
+            }
+            SearchTarget::Symbols => {
+                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+                self.search_symbols(Parameters(SearchSymbolsParams {
+                    crate_name,
+                    query,
+                    kinds,
+                    limit,
+                    version,
+                }))
+                .await
+            }
+            SearchTarget::Code => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                if language.is_some_and(|language| language != SearchLanguage::Python) {
+                    return Err(ErrorData::invalid_params(
+                        "search target 'code' currently supports language 'python'; use read target 'implementation' for known Node paths",
+                        None,
+                    ));
+                }
+                self.semantic_search(Parameters(SemanticSearchParams {
+                    language: SearchLanguage::Python.as_str().to_string(),
+                    package_name,
+                    query,
+                    limit,
+                    context_path,
+                }))
+                .await
+            }
+            SearchTarget::TraitImpls => {
+                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+                self.list_trait_impls(Parameters(ListTraitImplsParams {
+                    crate_name,
+                    trait_path: query,
+                    version,
+                }))
+                .await
+            }
+            SearchTarget::ImplsForType => {
+                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+                self.list_impls_for_type(Parameters(ListImplsForTypeParams {
+                    crate_name,
+                    type_path: query,
+                    version,
+                }))
+                .await
+            }
+        }
+    }
+
+    /// Fetch documentation/source or resolve a specific item.
+    #[tool(
+        description = "Read a known documentation or source target. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata)."
+    )]
+    pub async fn read(&self, params: Parameters<ReadParams>) -> Result<CallToolResult, ErrorData> {
+        let ReadParams {
+            target,
+            path,
+            language,
+            package,
+            version,
+            method,
+            context_path,
+            context_lines,
+            import_line,
+            code_block,
+            include_private,
+        } = params.0;
+
+        match target {
+            ReadTarget::ItemDoc => {
+                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+                self.get_item_doc(Parameters(GetItemDocParams {
+                    crate_name,
+                    path,
+                    version,
+                }))
+                .await
+            }
+            ReadTarget::Source => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                let language = language.unwrap_or(ReadLanguage::Rust);
+                match language {
+                    ReadLanguage::Python | ReadLanguage::Node => {
+                        self.get_implementation(Parameters(GetImplementationParams {
+                            language: language.as_str().to_string(),
+                            package_name,
+                            item_path: path,
+                            context_path,
+                        }))
+                        .await
+                    }
+                    ReadLanguage::Rust => {
+                        self.source_snippet(Parameters(SourceSnippetParams {
+                            crate_name: package_name,
+                            item_path: path,
+                            context_lines,
+                            version,
+                        }))
+                        .await
+                    }
+                }
+            }
+            ReadTarget::Implementation => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                let language = language.unwrap_or(ReadLanguage::Python);
+                if language == ReadLanguage::Rust {
+                    return Err(ErrorData::invalid_params(
+                        "read target 'implementation' supports python/node; use item_doc or source for Rust",
+                        None,
+                    ));
+                }
+                self.get_implementation(Parameters(GetImplementationParams {
+                    language: language.as_str().to_string(),
+                    package_name,
+                    item_path: path,
+                    context_path,
+                }))
+                .await
+            }
+            ReadTarget::Imports => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                let language = language.ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "read target 'imports' requires parameter 'language'",
+                        None,
+                    )
+                })?;
+                let import_line = import_line.or_else(|| {
+                    if code_block.is_none() {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                });
+                self.resolve_imports(Parameters(
+                    crate::doc_engine::types::ImportResolutionParams {
+                        language: language.as_str().to_string(),
+                        package: package_name,
+                        version,
+                        import_line,
+                        code_block,
+                        context_path,
+                    },
+                ))
+                .await
+            }
+            ReadTarget::ClassMethods => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                self.list_class_methods(Parameters(ListClassMethodsParams {
+                    language: language
+                        .unwrap_or(ReadLanguage::Python)
+                        .as_str()
+                        .to_string(),
+                    package_name,
+                    item_path: path,
+                    include_private,
+                    include_inherited: None,
+                    context_path,
+                }))
+                .await
+            }
+            ReadTarget::ClassMethod => {
+                let package_name =
+                    required_param(&package, "package", target.as_str())?.to_string();
+                let method_name = required_param(&method, "method", target.as_str())?.to_string();
+                self.get_class_method(Parameters(GetClassMethodParams {
+                    language: language
+                        .unwrap_or(ReadLanguage::Python)
+                        .as_str()
+                        .to_string(),
+                    package_name,
+                    item_path: path,
+                    method_name,
+                    context_path,
+                }))
+                .await
+            }
+            ReadTarget::CrateInfo => {
+                let name = package
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path.trim())
+                    .to_string();
+                self.crate_info(Parameters(CrateInfoParams { name })).await
+            }
+        }
+    }
+}
+
+impl RustDocsMcpServer {
     /// Search for crates on crates.io
-    #[tool(description = "Search for crates on crates.io with optional limit")]
     pub async fn search_crates(
         &self,
         params: Parameters<SearchCratesParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let SearchCratesParams { query, limit } = params.0;
 
@@ -455,28 +904,15 @@ impl RustDocsMcpServer {
         })?
         .map_err(|e| ErrorData::internal_error(format!("Failed to search crates.io for '{query}': {e}. Ensure you have internet connectivity and the query is valid."), None))?;
 
-        let json_value = serde_json::to_value(&results).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize crate search results: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&results, "crate search results")
     }
 
     /// Get detailed information about a specific crate
-    #[tool(description = "Get detailed information about a specific crate")]
     pub async fn crate_info(
         &self,
         params: Parameters<CrateInfoParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let CrateInfoParams { name } = params.0;
 
@@ -487,25 +923,15 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to fetch metadata for crate '{name}': {e}. Verify the crate name is spelled correctly and exists on crates.io."), None)
         })?;
 
-        let json_value = serde_json::to_value(&info).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize crate metadata: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&info, "crate metadata")
     }
 
     /// Get documentation for a specific item in a crate
-    #[tool(description = "Get documentation for a specific item in a crate")]
     pub async fn get_item_doc(
         &self,
         params: Parameters<GetItemDocParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let GetItemDocParams {
             crate_name,
@@ -543,25 +969,15 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to retrieve documentation for '{crate_name}::{path}': {e}. The item may not exist or the rustdoc format may be incompatible."), None)
         })?;
 
-        let json_value = serde_json::to_value(&doc).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize documentation data: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&doc, "documentation data")
     }
 
     /// List all implementations of a trait
-    #[tool(description = "List all implementations of a specific trait")]
     pub async fn list_trait_impls(
         &self,
         params: Parameters<ListTraitImplsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let ListTraitImplsParams {
             crate_name,
@@ -589,28 +1005,15 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to list implementations for trait '{crate_name}::{trait_path}': {e}. Verify the trait exists and is accessible."), None)
         })?;
 
-        let json_value = serde_json::to_value(&impls).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize trait implementation list: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&impls, "trait implementation list")
     }
 
     /// List all trait implementations for a specific type
-    #[tool(description = "List all trait implementations for a specific type")]
     pub async fn list_impls_for_type(
         &self,
         params: Parameters<ListImplsForTypeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let ListImplsForTypeParams {
             crate_name,
@@ -638,28 +1041,15 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to list trait implementations for type '{crate_name}::{type_path}': {e}. Verify the type exists."), None)
         })?;
 
-        let json_value = serde_json::to_value(&impls).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize type implementation list: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&impls, "type implementation list")
     }
 
     /// Get source code snippet for an item
-    #[tool(description = "Get source code snippet for a specific item")]
     pub async fn source_snippet(
         &self,
         params: Parameters<SourceSnippetParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let SourceSnippetParams {
             crate_name,
@@ -697,17 +1087,10 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to retrieve source code for '{crate_name}::{item_path}': {e}. The source may not be available or the item path may be incorrect."), None)
         })?;
 
-        let json_value = serde_json::to_value(&snippet).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize source snippet: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&snippet, "source snippet")
     }
 
     /// Get the implementation and documentation for a code item from a local environment
-    #[tool(
-        description = "Get the implementation and documentation for an item from an installed package (Python/Node.js)."
-    )]
     pub async fn get_implementation(
         &self,
         params: Parameters<GetImplementationParams>,
@@ -719,19 +1102,8 @@ impl RustDocsMcpServer {
             context_path,
         } = params.0;
 
-        // Check if the requested language tools are enabled
         let lang_lower = language.trim().to_lowercase();
-        if lang_lower == "python" && !self.config.python_enabled {
-            return Err(ErrorData::invalid_request(
-                "Python tools are disabled. To enable, start the server without the --no-python flag (or use --python-only for Python-only mode).",
-                None,
-            ));
-        } else if lang_lower == "node" && !self.config.node_enabled {
-            return Err(ErrorData::invalid_request(
-                "Node.js tools are disabled. To enable, start the server without the --no-node flag (or use --node-only for Node.js-only mode).",
-                None,
-            ));
-        }
+        self.ensure_language_enabled(&lang_lower)?;
 
         if package_name.trim().is_empty() {
             return Err(ErrorData::invalid_params(
@@ -771,30 +1143,16 @@ impl RustDocsMcpServer {
             ErrorData::internal_error(format!("Failed to get implementation for '{item_path}' in package '{package_name}': {e}. Check that the package is installed and the path format is correct (e.g., 'module.py#ClassName')."), None)
         })?;
 
-        let json_value = serde_json::to_value(&context).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize implementation context: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&context, "implementation context")
     }
 
     /// Resolve import statements to concrete symbol source locations (best-effort).
-    #[tool(description = "Resolve import statements (use/import/from) to symbol source locations")]
     pub async fn resolve_imports(
         &self,
         params: Parameters<crate::doc_engine::types::ImportResolutionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
-
         let p = params.0;
+        self.ensure_language_enabled(&p.language)?;
 
         // Basic validation
         if p.language.trim().is_empty() {
@@ -824,28 +1182,15 @@ impl RustDocsMcpServer {
                 ErrorData::internal_error(format!("Failed to resolve imports for package '{}': {e}. Ensure the package is installed and the import statement is valid.", p.package), None)
             })?;
 
-        let json_value = serde_json::to_value(&response).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize import resolution results: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&response, "import resolution results")
     }
 
     /// Search for symbols within a crate
-    #[tool(description = "Search for symbols within a crate using full-text search")]
     pub async fn search_symbols(
         &self,
         params: Parameters<SearchSymbolsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.rust_enabled {
-            return Err(ErrorData::invalid_request(
-                "Rust tools are disabled. To enable, start the server without the --no-rust flag (or use --rust-only for Rust-only mode).",
-                None,
-            ));
-        }
+        self.ensure_rust_enabled()?;
 
         let SearchSymbolsParams {
             crate_name,
@@ -923,30 +1268,15 @@ impl RustDocsMcpServer {
             })
             .collect();
 
-        let json_value = serde_json::to_value(&shared_results).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize symbol search results: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&shared_results, "symbol search results")
     }
 
     /// Perform semantic semantic search across local language packages (Python support).
-    #[tool(
-        description = "Perform semantic search within a local package (currently Python support)"
-    )]
     pub async fn semantic_search(
         &self,
         params: Parameters<SemanticSearchParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.python_enabled {
-            return Err(ErrorData::invalid_request(
-                "Python tools are disabled. To enable, start the server without the --no-python flag (or use --python-only for Python-only mode).",
-                None,
-            ));
-        }
+        self.ensure_python_enabled()?;
 
         let SemanticSearchParams {
             language,
@@ -1027,28 +1357,15 @@ impl RustDocsMcpServer {
             )
         })?;
 
-        let json_value = serde_json::to_value(&results).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize semantic search results: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&results, "semantic search results")
     }
 
     /// List all methods of a class
-    #[tool(description = "List all methods of a class with signatures and metadata")]
     pub async fn list_class_methods(
         &self,
         params: Parameters<ListClassMethodsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.python_enabled {
-            return Err(ErrorData::invalid_request(
-                "Python tools are disabled. To enable, start the server without the --no-python flag (or use --python-only for Python-only mode).",
-                None,
-            ));
-        }
+        self.ensure_python_enabled()?;
 
         let ListClassMethodsParams {
             language,
@@ -1069,16 +1386,7 @@ impl RustDocsMcpServer {
         // Validate that item_path doesn't include package name prefix
         validate_python_item_path(&item_path, &package_name)?;
 
-        // Parse item_path: "path/to/file#ClassName"
-        let parts: Vec<&str> = item_path.split('#').collect();
-        if parts.len() != 2 {
-            return Err(ErrorData::invalid_params(
-                "item_path must be in format 'path/to/file#ClassName'",
-                None,
-            ));
-        }
-        let relative_path = parts[0];
-        let class_name = parts[1];
+        let (relative_path, class_name) = parse_python_item_path(&item_path)?;
 
         let context = std::path::PathBuf::from(context_path.as_deref().unwrap_or("."));
 
@@ -1097,25 +1405,15 @@ impl RustDocsMcpServer {
                 ErrorData::internal_error(format!("Failed to list methods for class '{class_name}' in '{package_name}': {e}. Verify the class exists at '{relative_path}'."), None)
             })?;
 
-        let json_value = serde_json::to_value(&methods).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize class methods: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&methods, "class methods")
     }
 
     /// Get a specific method from a class
-    #[tool(description = "Get the implementation of a specific method from a class")]
     pub async fn get_class_method(
         &self,
         params: Parameters<GetClassMethodParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.python_enabled {
-            return Err(ErrorData::invalid_request(
-                "Python tools are disabled. To enable, start the server without the --no-python flag (or use --python-only for Python-only mode).",
-                None,
-            ));
-        }
+        self.ensure_python_enabled()?;
 
         let GetClassMethodParams {
             language,
@@ -1135,16 +1433,7 @@ impl RustDocsMcpServer {
         // Validate that item_path doesn't include package name prefix
         validate_python_item_path(&item_path, &package_name)?;
 
-        // Parse item_path: "path/to/file#ClassName"
-        let parts: Vec<&str> = item_path.split('#').collect();
-        if parts.len() != 2 {
-            return Err(ErrorData::invalid_params(
-                "item_path must be in format 'path/to/file#ClassName'",
-                None,
-            ));
-        }
-        let relative_path = parts[0];
-        let class_name = parts[1];
+        let (relative_path, class_name) = parse_python_item_path(&item_path)?;
 
         let context = std::path::PathBuf::from(context_path.as_deref().unwrap_or("."));
 
@@ -1163,25 +1452,15 @@ impl RustDocsMcpServer {
                 ErrorData::internal_error(format!("Failed to get method '{method_name}' from class '{class_name}': {e}. Verify the method exists and is accessible."), None)
             })?;
 
-        let json_value = serde_json::to_value(&method).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize class method data: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&method, "class method data")
     }
 
     /// Search code across a package
-    #[tool(description = "Search for code patterns across an entire Python package")]
     pub async fn search_package_code(
         &self,
         params: Parameters<SearchPackageCodeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.python_enabled {
-            return Err(ErrorData::invalid_request(
-                "Python tools are disabled. To enable, start the server without the --no-python flag (or use --python-only for Python-only mode).",
-                None,
-            ));
-        }
+        self.ensure_python_enabled()?;
 
         let SearchPackageCodeParams {
             language,
@@ -1228,28 +1507,15 @@ impl RustDocsMcpServer {
                 ErrorData::internal_error(format!("Failed to search package '{package_name}' for pattern '{pattern}': {e}. Check that the package is installed and the regex pattern is valid."), None)
             })?;
 
-        let json_value = serde_json::to_value(&results).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize package search results: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&results, "package search results")
     }
 
     /// Get cache statistics
-    #[tool(description = "Get cache statistics and performance metrics")]
     pub async fn get_cache_stats(
         &self,
         _params: Parameters<CacheStatsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.cache_enabled {
-            return Err(ErrorData::invalid_request(
-                "Cache management tools are disabled. To enable, start the server without the --no-cache flag.",
-                None,
-            ));
-        }
+        self.ensure_cache_enabled()?;
 
         let stats = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1259,25 +1525,15 @@ impl RustDocsMcpServer {
         .map_err(|_| ErrorData::internal_error("Timeout getting cache stats".to_string(), None))?
         .map_err(|e| ErrorData::internal_error(format!("Failed to retrieve cache statistics: {e}. The cache directory may be inaccessible."), None))?;
 
-        let json_value = serde_json::to_value(&stats).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize cache statistics: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&stats, "cache statistics")
     }
 
     /// Clear cache entries
-    #[tool(description = "Clear cache entries for all crates or a specific crate")]
     pub async fn clear_cache(
         &self,
         params: Parameters<ClearCacheParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.cache_enabled {
-            return Err(ErrorData::invalid_request(
-                "Cache management tools are disabled. To enable, start the server without the --no-cache flag.",
-                None,
-            ));
-        }
+        self.ensure_cache_enabled()?;
 
         let result = if let Some(ref crate_name) = params.0.crate_name {
             // Clear cache for specific crate
@@ -1295,25 +1551,15 @@ impl RustDocsMcpServer {
             })?
         };
 
-        let json_value = serde_json::to_value(&result).map_err(|e| {
-            ErrorData::internal_error(format!("Failed to serialize cache clear result: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&result, "cache clear result")
     }
 
     /// Cleanup expired cache entries
-    #[tool(description = "Remove expired cache entries based on TTL")]
     pub async fn cleanup_cache(
         &self,
         _params: Parameters<CacheStatsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if !self.config.cache_enabled {
-            return Err(ErrorData::invalid_request(
-                "Cache management tools are disabled. To enable, start the server without the --no-cache flag.",
-                None,
-            ));
-        }
+        self.ensure_cache_enabled()?;
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
@@ -1323,14 +1569,7 @@ impl RustDocsMcpServer {
         .map_err(|_| ErrorData::internal_error("Timeout cleaning up cache".to_string(), None))?
         .map_err(|e| ErrorData::internal_error(format!("Failed to clean up expired cache entries: {e}. Some entries may be locked or the cache directory may be inaccessible."), None))?;
 
-        let json_value = serde_json::to_value(&result).map_err(|e| {
-            ErrorData::internal_error(
-                format!("Failed to serialize cache cleanup result: {e}"),
-                None,
-            )
-        })?;
-
-        Ok(CallToolResult::structured(json_value))
+        to_tool_result(&result, "cache cleanup result")
     }
 }
 
@@ -1340,14 +1579,14 @@ impl ServerHandler for RustDocsMcpServer {
             protocol_version: Default::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             server_info: Implementation {
-                name: "rust-docs-mcp-server".to_string(),
+                name: "dociium".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                title: Some("Rust Docs MCP Server".to_string()),
-                website_url: Some("https://github.com/anthropics/claude-code".to_string()),
+                title: Some("Dociium Docs MCP".to_string()),
+                website_url: Some("https://github.com/labiium/dociium".to_string()),
                 icons: Some(vec![]),
             },
             instructions: Some(
-                "Rust Documentation MCP Server - Query Rust crate documentation, explore traits, implementations, and source code. Use search_crates to find crates, crate_info for details, get_item_doc for documentation, list_trait_impls/list_impls_for_type for implementation exploration, source_snippet for code viewing, search_symbols for symbol discovery, get_cache_stats for cache statistics, clear_cache to clear cache entries, and cleanup_cache to remove expired entries."
+                "Code documentation and source search for Rust, Python, and Node. Use search to find crates, symbols, code, or trait/type implementations. Use read to fetch docs, source, implementations, import resolutions, class methods, or crate metadata."
                     .to_string(),
             ),
         }
@@ -1366,42 +1605,10 @@ impl ServerHandler for RustDocsMcpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
-        // Get the full list from the router
         let all_tools = self.tool_router.list_all();
-
-        // Filter tools based on config
         let filtered_tools: Vec<rmcp::model::Tool> = all_tools
             .into_iter()
-            .filter(|tool| {
-                let name = tool.name.as_ref();
-                match name {
-                    // Rust tools (8 tools)
-                    "search_crates"
-                    | "crate_info"
-                    | "get_item_doc"
-                    | "list_trait_impls"
-                    | "list_impls_for_type"
-                    | "source_snippet"
-                    | "resolve_imports"
-                    | "search_symbols" => self.config.rust_enabled,
-                    // Python tools (4 tools)
-                    "semantic_search"
-                    | "list_class_methods"
-                    | "get_class_method"
-                    | "search_package_code" => self.config.python_enabled,
-                    // Cache tools (3 tools)
-                    "get_cache_stats" | "clear_cache" | "cleanup_cache" => {
-                        self.config.cache_enabled
-                    }
-                    // Cross-language tool (get_implementation supports Python and Node.js)
-                    "get_implementation" => {
-                        // Show this tool if either Python or Node.js is enabled
-                        self.config.python_enabled || self.config.node_enabled
-                    }
-                    // Default: include the tool (shouldn't happen for known tools)
-                    _ => true,
-                }
-            })
+            .filter(|tool| self.config.is_advertised(tool.name.as_ref()))
             .collect();
 
         Ok(rmcp::model::ListToolsResult {
@@ -1487,7 +1694,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_config_validate_with_cache() {
+    fn test_tool_config_validate_rejects_cache_only_mcp_server() {
         let config = ToolConfig {
             rust_enabled: false,
             python_enabled: false,
@@ -1495,7 +1702,145 @@ mod tests {
             cache_enabled: true,
         };
 
-        assert!(config.validate().is_ok());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_tool_config_advertises_thin_language_tools() {
+        let rust = ToolConfig::rust_only();
+        assert!(rust.is_advertised("search"));
+        assert!(rust.is_advertised("read"));
+        assert!(!rust.is_advertised("search_crates"));
+        assert!(!rust.is_advertised("resolve_imports"));
+        assert!(!rust.is_advertised("crate_info"));
+        assert!(!rust.is_advertised("semantic_search"));
+        assert!(!rust.is_advertised("get_implementation"));
+        assert!(!rust.is_advertised("get_cache_stats"));
+
+        let python = ToolConfig::python_only();
+        assert!(python.is_advertised("search"));
+        assert!(python.is_advertised("read"));
+        assert!(!python.is_advertised("search_crates"));
+        assert!(!python.is_advertised("semantic_search"));
+        assert!(!python.is_advertised("get_implementation"));
+        assert!(!python.is_advertised("resolve_imports"));
+        assert!(!python.is_advertised("list_class_methods"));
+        assert!(!python.is_advertised("get_class_method"));
+        assert!(!python.is_advertised("search_package_code"));
+        assert!(!python.is_advertised("get_cache_stats"));
+
+        let node = ToolConfig::node_only();
+        assert!(node.is_advertised("search"));
+        assert!(node.is_advertised("read"));
+        assert!(!node.is_advertised("search_crates"));
+        assert!(!node.is_advertised("semantic_search"));
+        assert!(!node.is_advertised("get_implementation"));
+        assert!(!node.is_advertised("resolve_imports"));
+        assert!(!node.is_advertised("get_cache_stats"));
+    }
+
+    #[test]
+    fn test_default_advertisement_contains_only_thin_tools() {
+        let config = ToolConfig::all();
+        for tool in DEFAULT_ADVERTISED_TOOLS {
+            assert!(config.is_advertised(tool), "{tool} should be advertised");
+        }
+
+        for hidden in [
+            "search_crates",
+            "crate_info",
+            "get_item_doc",
+            "list_trait_impls",
+            "list_impls_for_type",
+            "source_snippet",
+            "search_symbols",
+            "semantic_search",
+            "get_implementation",
+            "resolve_imports",
+            "get_cache_stats",
+            "clear_cache",
+            "cleanup_cache",
+            "list_class_methods",
+            "get_class_method",
+            "search_package_code",
+        ] {
+            assert!(!config.is_advertised(hidden), "{hidden} should be hidden");
+        }
+    }
+
+    #[test]
+    fn test_advertised_tool_counts_stay_small() {
+        let known_tools = [
+            "search_crates",
+            "search",
+            "read",
+            "crate_info",
+            "get_item_doc",
+            "list_trait_impls",
+            "list_impls_for_type",
+            "source_snippet",
+            "get_implementation",
+            "resolve_imports",
+            "search_symbols",
+            "semantic_search",
+            "list_class_methods",
+            "get_class_method",
+            "search_package_code",
+            "get_cache_stats",
+            "clear_cache",
+            "cleanup_cache",
+        ];
+
+        let count = |config: ToolConfig| {
+            known_tools
+                .iter()
+                .filter(|tool| config.is_advertised(tool))
+                .count()
+        };
+
+        assert_eq!(count(ToolConfig::all()), 2);
+        assert_eq!(count(ToolConfig::rust_only()), 2);
+        assert_eq!(count(ToolConfig::python_only()), 2);
+        assert_eq!(count(ToolConfig::node_only()), 2);
+    }
+
+    #[test]
+    fn test_registered_mcp_router_contains_only_search_and_read() {
+        let mut names: Vec<String> = RustDocsMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        names.sort();
+
+        assert_eq!(names, ["read", "search"]);
+    }
+
+    #[test]
+    fn test_search_read_schemas_advertise_only_canonical_targets() {
+        let search_schema = serde_json::to_string(&schemars::schema_for!(SearchParams)).unwrap();
+        assert!(search_schema.contains("trait_impls"));
+        assert!(search_schema.contains("impls_for_type"));
+        assert!(!search_schema.contains("semantic_search"));
+
+        let read_schema = serde_json::to_string(&schemars::schema_for!(ReadParams)).unwrap();
+        assert!(read_schema.contains("class_methods"));
+        assert!(read_schema.contains("crate_info"));
+        assert!(!read_schema.contains("source_snippet"));
+        assert!(!read_schema.contains("resolve_imports"));
+    }
+
+    #[test]
+    fn test_tool_config_filters_language_calls() {
+        let python = ToolConfig::python_only();
+        assert!(python.allows_language("python"));
+        assert!(!python.allows_language("rust"));
+        assert!(!python.allows_language("node"));
+
+        let node = ToolConfig::node_only();
+        assert!(node.allows_language("javascript"));
+        assert!(node.allows_language("typescript"));
+        assert!(!node.allows_language("python"));
     }
 
     // ===== Input Validation Tests =====

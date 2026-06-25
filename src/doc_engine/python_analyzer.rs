@@ -606,16 +606,14 @@ def delete_user(user_id):
     pass
 "#;
 
-        let temp_file = std::env::temp_dir().join("test_search.py");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_file = temp_dir.path().join("test_search.py");
         std::fs::write(&temp_file, source).unwrap();
 
-        let results =
-            search_package(temp_file.parent().unwrap(), "find_.*", SearchMode::Name, 10).unwrap();
+        let results = search_package(temp_dir.path(), "find_.*", SearchMode::Name, 10).unwrap();
 
         assert!(results.iter().any(|r| r.item_name == "find_user"));
         assert!(results.iter().any(|r| r.item_name == "find_product"));
         assert!(!results.iter().any(|r| r.item_name == "delete_user"));
-
-        std::fs::remove_file(&temp_file).ok();
     }
 }
