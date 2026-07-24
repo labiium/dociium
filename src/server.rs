@@ -14,10 +14,43 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::sync::Arc;
+use tokio::fs;
 
 /// The complete MCP tool surface exposed to agents.
 const DEFAULT_ADVERTISED_TOOLS: &[&str] = &["search", "read"];
+
+/// Sent once during MCP `initialize`. Encodes the per-target required-field
+/// rules so the model has them in context even if it doesn't parse every
+/// per-property description.
+const DOCIIUM_INSTRUCTIONS: &str = "\
+Dociium gives you read-only access to Rust, Python, and Node package documentation and source code. \
+You have exactly TWO tools: `search` and `read`. Each tool's `target` field selects one variant; \
+each variant has its own REQUIRED fields. Send exactly the fields the variant requires — extras are rejected.
+
+## search
+- target=crates         -> {target, query, [limit]}                search crates.io
+- target=symbols        -> {target, package, query, [kinds], [limit], [version]}    search Rust symbols in a crate
+- target=code           -> {target, package, query, [limit], [context_path]}        Python semantic search
+- target=trait_impls    -> {target, package, trait_path, [version]}                  Rust types implementing a trait
+- target=impls_for_type -> {target, package, type_path, [version]}                   Rust traits for a type
+
+## read
+- target=item_doc       -> {target, package, path, [version]}                       rustdoc for a Rust item
+- target=source         -> {target, package, path, [language], [version], [context_lines], [context_path]}  source (rust default; language-only modes infer their language)
+- target=implementation -> {target, package, path, [language], [context_path]}      Python/Node implementation (python default)
+- target=imports        -> {target, package, language, import_line OR code_block, [version], [context_path]}
+- target=class_methods  -> {target, package, path, [language], [include_private], [limit], [context_path]}
+- target=class_method   -> {target, package, path, method, [language], [context_path]}
+- target=crate_info     -> {target, package}                                         crate metadata
+
+## Common mistakes to avoid
+- `search target=symbols` REQUIRES `package`. There is no default — supply the crate name.
+- `read target=item_doc` REQUIRES both `package` and `path`.
+- `read target=imports` REQUIRES `language` and exactly one of `import_line` or `code_block`.
+- Python paths are RELATIVE TO PACKAGE ROOT: `sessions.py#Session`, NOT `requests/sessions.py#Session`.
+- For Rust, paths use `::`: `tokio::sync::Mutex`.";
 
 /// Configuration for selective tool enablement
 #[derive(Debug, Clone)]
@@ -190,96 +223,254 @@ impl ReadLanguage {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SearchTarget {
-    Crates,
-    Symbols,
-    Code,
-    TraitImpls,
-    ImplsForType,
+pub enum ImplementationLanguage {
+    Python,
+    Node,
 }
 
-impl SearchTarget {
+impl ImplementationLanguage {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Crates => "crates",
-            Self::Symbols => "symbols",
-            Self::Code => "code",
-            Self::TraitImpls => "trait_impls",
-            Self::ImplsForType => "impls_for_type",
+            Self::Python => "python",
+            Self::Node => "node",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ReadTarget {
-    ItemDoc,
-    Source,
-    Implementation,
-    Imports,
-    ClassMethods,
-    ClassMethod,
-    CrateInfo,
+pub enum PythonLanguage {
+    Python,
 }
 
-impl ReadTarget {
+impl PythonLanguage {
     fn as_str(self) -> &'static str {
-        match self {
-            Self::ItemDoc => "item_doc",
-            Self::Source => "source",
-            Self::Implementation => "implementation",
-            Self::Imports => "imports",
-            Self::ClassMethods => "class_methods",
-            Self::ClassMethod => "class_method",
-            Self::CrateInfo => "crate_info",
+        "python"
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ImportInput {
+    /// Resolve one import statement.
+    Line {
+        /// The single import line to resolve.
+        import_line: String,
+    },
+    /// Resolve import statements found in a code block.
+    Block {
+        /// A code block containing one or more import lines.
+        code_block: String,
+    },
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum ImportInputSchema {
+    Line { import_line: String },
+    Block { code_block: String },
+}
+
+impl JsonSchema for ImportInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ImportInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = ImportInputSchema::json_schema(generator);
+        if let Some(object) = schema.as_object_mut() {
+            if let Some(alternatives) = object.remove("anyOf") {
+                object.insert("oneOf".to_string(), alternatives);
+            }
+        }
+        schema
+    }
+}
+
+impl<'de> Deserialize<'de> for ImportInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ImportInputFields {
+            target: Option<serde::de::IgnoredAny>,
+            package: Option<serde::de::IgnoredAny>,
+            language: Option<serde::de::IgnoredAny>,
+            import_line: Option<String>,
+            code_block: Option<String>,
+            version: Option<serde::de::IgnoredAny>,
+            context_path: Option<serde::de::IgnoredAny>,
+        }
+
+        let fields = ImportInputFields::deserialize(deserializer)?;
+        let _ = (
+            fields.target,
+            fields.package,
+            fields.language,
+            fields.version,
+            fields.context_path,
+        );
+        match (fields.import_line, fields.code_block) {
+            (Some(import_line), None) => Ok(Self::Line { import_line }),
+            (None, Some(code_block)) => Ok(Self::Block { code_block }),
+            _ => Err(serde::de::Error::custom(
+                "exactly one of import_line or code_block is required",
+            )),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SearchParams {
-    /// Search text. For trait_impls this is the trait path; for impls_for_type this is the type path.
-    pub query: String,
-    /// Optional language hint: rust or python. Node currently supports read targets, not search targets.
-    pub language: Option<SearchLanguage>,
-    /// Search mode: crates, symbols, code, trait_impls, or impls_for_type. Defaults to crates unless language=python or package is set.
-    pub target: Option<SearchTarget>,
-    /// Optional crate/package scope. Required for symbols, code, trait_impls, and impls_for_type.
-    pub package: Option<String>,
-    /// Optional Rust symbol kind filters for target=symbols.
-    pub kinds: Option<Vec<String>>,
-    /// Optional Rust crate version for Rust scoped searches.
-    pub version: Option<String>,
-    /// Maximum results. Defaults are target-specific.
-    pub limit: Option<u32>,
-    /// Optional project root for local Python package indexing.
-    pub context_path: Option<String>,
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SearchParams {
+    /// Search Rust crates on crates.io. Example: `{"target":"crates","query":"async http"}`.
+    Crates {
+        /// crates.io search text, e.g. "async http".
+        query: String,
+        /// Maximum results; defaults to 10.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Search Rust symbols by name inside a crate. Example: `{"target":"symbols","package":"tokio","query":"spawn"}`.
+    Symbols {
+        /// Crate name, e.g. "tokio".
+        package: String,
+        /// Symbol name substring, e.g. "spawn".
+        query: String,
+        /// Optional kind filters: fn, struct, trait, enum, method, type, const, macro, mod.
+        kinds: Option<Vec<String>>,
+        /// Maximum results; defaults to 20.
+        #[serde(default)]
+        limit: Option<u32>,
+        /// Optional crate version, e.g. "1.40.0".
+        version: Option<String>,
+    },
+    /// Semantic code search inside a Python package. Example: `{"target":"code","package":"requests","query":"send http post with json"}`.
+    Code {
+        /// Python package name as installed, e.g. "requests".
+        package: String,
+        /// Natural-language intent, e.g. "send http post with json".
+        query: String,
+        /// Maximum results; defaults to 10, max 50.
+        #[serde(default)]
+        limit: Option<u32>,
+        /// Optional project root so Dociium can resolve the project's virtualenv or Node workspace.
+        context_path: Option<String>,
+    },
+    /// List Rust types implementing a trait. Example: `{"target":"trait_impls","package":"serde","trait_path":"Serialize"}`.
+    TraitImpls {
+        /// Crate name, e.g. "serde".
+        package: String,
+        /// Fully-qualified trait path, e.g. "std::fmt::Display" or "serde::Serialize".
+        trait_path: String,
+        /// Optional crate version.
+        version: Option<String>,
+    },
+    /// List Rust traits implemented by a type. Example: `{"target":"impls_for_type","package":"tokio","type_path":"Mutex"}`.
+    ImplsForType {
+        /// Crate name, e.g. "tokio".
+        package: String,
+        /// Fully-qualified type path, e.g. "Vec" or "tokio::sync::Mutex".
+        type_path: String,
+        /// Optional crate version.
+        version: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ReadParams {
-    /// Read mode: item_doc, source, implementation, imports, class_methods, class_method, or crate_info.
-    pub target: ReadTarget,
-    /// Item path, import line, class path, or crate name for crate_info.
-    pub path: String,
-    /// Optional language hint: rust, python, or node.
-    pub language: Option<ReadLanguage>,
-    /// Optional crate/package scope. Required for item/source/implementation/import/class targets.
-    pub package: Option<String>,
-    /// Optional Rust crate version for Rust documentation/source targets.
-    pub version: Option<String>,
-    /// Method name for target=class_method.
-    pub method: Option<String>,
-    /// Optional project root for local Python/Node package resolution.
-    pub context_path: Option<String>,
-    /// Rust source snippet context lines for target=source.
-    pub context_lines: Option<u32>,
-    /// Optional import line for target=imports; defaults to path when code_block is absent.
-    pub import_line: Option<String>,
-    /// Optional code block for target=imports.
-    pub code_block: Option<String>,
-    /// Include private Python class methods for target=class_methods.
-    pub include_private: Option<bool>,
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadParams {
+    /// Read rustdoc for a Rust item. Example: `{"target":"item_doc","package":"serde","path":"Serialize"}`.
+    ItemDoc {
+        /// Crate name, e.g. "serde".
+        package: String,
+        /// Rust item path, e.g. "Serialize" or "tokio::sync::Mutex".
+        path: String,
+        /// Optional crate version.
+        version: Option<String>,
+    },
+    /// Read source code for a known item. Example: `{"target":"source","package":"tokio","path":"sync::Mutex::new","language":"rust"}`.
+    Source {
+        /// Package or crate name, e.g. "tokio" or "requests".
+        package: String,
+        /// Item path. For `language=rust` use a Rust item path like "sync::Mutex::new"; for `language=python` or `language=node` use `file.py#ClassName`.
+        path: String,
+        /// Language of the package: rust (default), python, or node.
+        #[serde(default)]
+        language: Option<ReadLanguage>,
+        /// Optional crate version (Rust only).
+        version: Option<String>,
+        /// Context lines around the snippet (Rust only); defaults to 5, max 100.
+        #[serde(default)]
+        context_lines: Option<u32>,
+        /// Optional project root for Python/Node package resolution.
+        context_path: Option<String>,
+    },
+    /// Read a Python or Node implementation by path. Example: `{"target":"implementation","package":"requests","path":"sessions.py#Session"}`.
+    Implementation {
+        /// Package name, e.g. "requests" or "express".
+        package: String,
+        /// Path within the package, format `file.py#ClassOrFunction`. Path is RELATIVE TO PACKAGE ROOT (no package prefix).
+        path: String,
+        /// Language: python (default) or node.
+        #[serde(default)]
+        language: Option<ImplementationLanguage>,
+        /// Optional project root for virtualenv or monorepo resolution.
+        context_path: Option<String>,
+    },
+    /// Resolve a Rust/Python/Node import statement to source locations. Example: `{"target":"imports","language":"python","package":"requests","import_line":"from requests import Session"}`.
+    Imports {
+        /// Package name, e.g. "requests".
+        package: String,
+        /// Language: rust, python, or node. REQUIRED.
+        language: ReadLanguage,
+        /// Exactly one import input form.
+        #[serde(flatten)]
+        input: ImportInput,
+        /// Optional Rust crate version.
+        version: Option<String>,
+        /// Optional project root for virtualenv resolution.
+        context_path: Option<String>,
+    },
+    /// List methods of a Python class. Example: `{"target":"class_methods","package":"flask","path":"app.py#Flask"}`.
+    ClassMethods {
+        /// Python package name, e.g. "flask".
+        package: String,
+        /// Path within the package, format `file.py#ClassName`. RELATIVE TO PACKAGE ROOT.
+        path: String,
+        /// Language: python (default).
+        #[serde(default)]
+        language: Option<PythonLanguage>,
+        /// Include methods starting with underscore.
+        include_private: Option<bool>,
+        /// Max methods to return (default 10). The model can override to fetch more.
+        #[serde(default)]
+        limit: Option<u32>,
+        /// Optional project root for virtualenv resolution.
+        context_path: Option<String>,
+    },
+    /// Read a single Python class method. Example: `{"target":"class_method","package":"requests","path":"sessions.py#Session","method":"get"}`.
+    ClassMethod {
+        /// Python package name, e.g. "requests".
+        package: String,
+        /// Path within the package, format `file.py#ClassName`. RELATIVE TO PACKAGE ROOT.
+        path: String,
+        /// Method name to retrieve, e.g. "get".
+        method: String,
+        /// Language: python (default).
+        #[serde(default)]
+        language: Option<PythonLanguage>,
+        /// Optional project root for virtualenv resolution.
+        context_path: Option<String>,
+    },
+    /// Read crate metadata from crates.io. Example: `{"target":"crate_info","package":"serde"}`.
+    CrateInfo {
+        /// Crate name.
+        package: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -377,6 +568,9 @@ pub struct ListClassMethodsParams {
     pub include_private: Option<bool>,
     /// Include inherited methods
     pub include_inherited: Option<bool>,
+    /// Max methods to return (default 10, max 100)
+    #[serde(default)]
+    pub limit: Option<u32>,
     /// Optional project context path
     pub context_path: Option<String>,
 }
@@ -429,38 +623,33 @@ pub struct CacheStatsParams {}
 
 /// Utility to validate crate names
 fn validate_crate_name(name: &str) -> Result<(), ErrorData> {
-    if name.is_empty() {
-        return Err(ErrorData::invalid_params(
-            "Crate name cannot be empty",
-            None,
-        ));
-    }
+    crate::doc_engine::finder::validate_rust_crate_name(name)
+        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))
+}
 
-    if name.len() > 64 {
-        return Err(ErrorData::invalid_params(
-            "Crate name too long (max 64 characters)",
-            None,
-        ));
+fn validate_crate_version(version: Option<&str>) -> Result<(), ErrorData> {
+    if let Some(version) = version {
+        crate::doc_engine::finder::validate_rust_version(version)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
     }
-
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(ErrorData::invalid_params(
-            "Crate name contains invalid characters",
-            None,
-        ));
-    }
-
-    if name.starts_with('-') || name.ends_with('-') {
-        return Err(ErrorData::invalid_params(
-            "Crate name cannot start or end with hyphen",
-            None,
-        ));
-    }
-
     Ok(())
+}
+
+fn validate_package_name(language: &str, package_name: &str) -> Result<(), ErrorData> {
+    let result = match language.trim().to_ascii_lowercase().as_str() {
+        "rust" => crate::doc_engine::finder::validate_rust_crate_name(package_name),
+        "python" => crate::doc_engine::finder::validate_python_package_name(package_name),
+        "node" | "javascript" | "typescript" => {
+            crate::doc_engine::finder::validate_node_package_name(package_name)
+        }
+        other => {
+            return Err(ErrorData::invalid_params(
+                format!("Unsupported language '{other}'"),
+                None,
+            ));
+        }
+    };
+    result.map_err(|e| ErrorData::invalid_params(e.to_string(), None))
 }
 
 /// Utility to validate item paths
@@ -567,21 +756,42 @@ fn parse_python_item_path(item_path: &str) -> Result<(&str, &str), ErrorData> {
     })
 }
 
-fn required_param<'a>(
-    value: &'a Option<String>,
-    name: &str,
-    target: &str,
-) -> Result<&'a str, ErrorData> {
-    value
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ErrorData::invalid_params(
-                format!("docs target '{target}' requires parameter '{name}'"),
-                None,
-            )
-        })
+fn infer_source_language(config: &ToolConfig) -> ReadLanguage {
+    let enabled_count = [
+        config.rust_enabled,
+        config.python_enabled,
+        config.node_enabled,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
+
+    if enabled_count == 1 {
+        if config.python_enabled {
+            return ReadLanguage::Python;
+        }
+        if config.node_enabled {
+            return ReadLanguage::Node;
+        }
+        return ReadLanguage::Rust;
+    }
+
+    ReadLanguage::Rust
+}
+
+fn normalize_python_source_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('#') || trimmed.ends_with(".py") {
+        return None;
+    }
+
+    let (module_path, item_name) = trimmed.rsplit_once('.')?;
+    if module_path.is_empty() || item_name.is_empty() {
+        return None;
+    }
+
+    let relative_path = format!("{}.py", module_path.replace('.', "/"));
+    Some(format!("{relative_path}#{item_name}"))
 }
 
 #[tool_router]
@@ -632,49 +842,26 @@ impl RustDocsMcpServer {
 
     /// Search documentation/code across languages.
     #[tool(
-        description = "Search documentation and code. Targets: crates (Rust crate discovery), symbols (Rust item search within package), code (Python semantic code search), trait_impls (Rust implementors of a trait), impls_for_type (Rust traits implemented for a type). Node packages are currently read-only; use read when you already know the item path."
+        description = "Search documentation and code. Python semantic search requires target='code', package='<installed package>', and query='<intent>'; never omit package. Other targets: crates (Rust discovery), symbols (Rust items within package), trait_impls, and impls_for_type. Node packages are read-only; use read for known Node paths. Keep limit small for focused searches."
     )]
     pub async fn search(
         &self,
         params: Parameters<SearchParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let SearchParams {
-            query,
-            language,
-            target,
-            package,
-            kinds,
-            version,
-            limit,
-            context_path,
-        } = params.0;
-
-        let has_package = package
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some();
-        let default_target = match language {
-            Some(SearchLanguage::Python) => SearchTarget::Code,
-            Some(SearchLanguage::Rust) | None => {
-                if has_package {
-                    SearchTarget::Symbols
-                } else {
-                    SearchTarget::Crates
-                }
-            }
-        };
-        let target = target.unwrap_or(default_target);
-
-        match target {
-            SearchTarget::Crates => {
+        match params.0 {
+            SearchParams::Crates { query, limit } => {
                 self.search_crates(Parameters(SearchCratesParams { query, limit }))
                     .await
             }
-            SearchTarget::Symbols => {
-                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+            SearchParams::Symbols {
+                package,
+                query,
+                kinds,
+                limit,
+                version,
+            } => {
                 self.search_symbols(Parameters(SearchSymbolsParams {
-                    crate_name,
+                    crate_name: package,
                     query,
                     kinds,
                     limit,
@@ -682,38 +869,41 @@ impl RustDocsMcpServer {
                 }))
                 .await
             }
-            SearchTarget::Code => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
-                if language.is_some_and(|language| language != SearchLanguage::Python) {
-                    return Err(ErrorData::invalid_params(
-                        "search target 'code' currently supports language 'python'; use read target 'implementation' for known Node paths",
-                        None,
-                    ));
-                }
+            SearchParams::Code {
+                package,
+                query,
+                limit,
+                context_path,
+            } => {
                 self.semantic_search(Parameters(SemanticSearchParams {
                     language: SearchLanguage::Python.as_str().to_string(),
-                    package_name,
+                    package_name: package,
                     query,
                     limit,
                     context_path,
                 }))
                 .await
             }
-            SearchTarget::TraitImpls => {
-                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+            SearchParams::TraitImpls {
+                package,
+                trait_path,
+                version,
+            } => {
                 self.list_trait_impls(Parameters(ListTraitImplsParams {
-                    crate_name,
-                    trait_path: query,
+                    crate_name: package,
+                    trait_path,
                     version,
                 }))
                 .await
             }
-            SearchTarget::ImplsForType => {
-                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+            SearchParams::ImplsForType {
+                package,
+                type_path,
+                version,
+            } => {
                 self.list_impls_for_type(Parameters(ListImplsForTypeParams {
-                    crate_name,
-                    type_path: query,
+                    crate_name: package,
+                    type_path,
                     version,
                 }))
                 .await
@@ -723,50 +913,106 @@ impl RustDocsMcpServer {
 
     /// Fetch documentation/source or resolve a specific item.
     #[tool(
-        description = "Read a known documentation or source target. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata)."
+        description = "Read a known documentation or source target. Pick the variant that matches your intent — each branch declares its own required fields, so the schema tells you exactly what to send. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata)."
     )]
     pub async fn read(&self, params: Parameters<ReadParams>) -> Result<CallToolResult, ErrorData> {
-        let ReadParams {
-            target,
-            path,
-            language,
-            package,
-            version,
-            method,
-            context_path,
-            context_lines,
-            import_line,
-            code_block,
-            include_private,
-        } = params.0;
-
-        match target {
-            ReadTarget::ItemDoc => {
-                let crate_name = required_param(&package, "package", target.as_str())?.to_string();
+        match params.0 {
+            ReadParams::ItemDoc {
+                package,
+                path,
+                version,
+            } => {
                 self.get_item_doc(Parameters(GetItemDocParams {
-                    crate_name,
+                    crate_name: package,
                     path,
                     version,
                 }))
                 .await
             }
-            ReadTarget::Source => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
-                let language = language.unwrap_or(ReadLanguage::Rust);
+            ReadParams::Source {
+                package,
+                path,
+                language,
+                version,
+                context_lines,
+                context_path,
+            } => {
+                let language = language.unwrap_or_else(|| infer_source_language(&self.config));
+                self.ensure_language_enabled(language.as_str())?;
                 match language {
                     ReadLanguage::Python | ReadLanguage::Node => {
-                        self.get_implementation(Parameters(GetImplementationParams {
-                            language: language.as_str().to_string(),
-                            package_name,
-                            item_path: path,
-                            context_path,
-                        }))
-                        .await
+                        if version.is_some() {
+                            return Err(ErrorData::invalid_params(
+                                "version is supported for Rust source reads only",
+                                None,
+                            ));
+                        }
+                        let implementation_path = if language == ReadLanguage::Python {
+                            normalize_python_source_path(&path).unwrap_or_else(|| path.clone())
+                        } else {
+                            path.clone()
+                        };
+
+                        if implementation_path.contains('#') {
+                            self.get_implementation(Parameters(GetImplementationParams {
+                                language: language.as_str().to_string(),
+                                package_name: package.clone(),
+                                item_path: implementation_path,
+                                context_path: context_path.clone(),
+                            }))
+                            .await
+                        } else {
+                            validate_package_name(language.as_str(), &package)?;
+                            let context = self.engine.resolve_context_dir(context_path.as_deref());
+                            let package_root = match language {
+                                ReadLanguage::Python => crate::doc_engine::finder::
+                                    find_python_package_path_with_context(&package, Some(&context)),
+                                ReadLanguage::Node => crate::doc_engine::finder::
+                                    find_node_package_path(&package, &context),
+                                ReadLanguage::Rust => unreachable!(),
+                            }
+                            .map_err(|e| {
+                                ErrorData::internal_error(
+                                    format!("Failed to find package '{package}': {e}"),
+                                    None,
+                                )
+                            })?;
+                            let file_path = crate::doc_engine::finder::resolve_package_file(
+                                &package_root,
+                                &path,
+                            )
+                            .map_err(|e| {
+                                ErrorData::invalid_params(
+                                    format!("Invalid source path '{path}': {e}"),
+                                    None,
+                                )
+                            })?;
+                            crate::doc_engine::finder::ensure_source_file_size(&file_path)
+                                .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+                            let source = fs::read_to_string(&file_path).await.map_err(|e| {
+                                ErrorData::internal_error(
+                                    format!(
+                                        "Failed to read source file '{}': {e}",
+                                        file_path.display()
+                                    ),
+                                    None,
+                                )
+                            })?;
+                            to_tool_result(
+                                &json!({
+                                    "file": path,
+                                    "package": package,
+                                    "language": language.as_str(),
+                                    "source": source,
+                                    "lines": source.lines().count(),
+                                }),
+                                "source file",
+                            )
+                        }
                     }
                     ReadLanguage::Rust => {
                         self.source_snippet(Parameters(SourceSnippetParams {
-                            crate_name: package_name,
+                            crate_name: package,
                             item_path: path,
                             context_lines,
                             version,
@@ -775,44 +1021,36 @@ impl RustDocsMcpServer {
                     }
                 }
             }
-            ReadTarget::Implementation => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
-                let language = language.unwrap_or(ReadLanguage::Python);
-                if language == ReadLanguage::Rust {
-                    return Err(ErrorData::invalid_params(
-                        "read target 'implementation' supports python/node; use item_doc or source for Rust",
-                        None,
-                    ));
-                }
+            ReadParams::Implementation {
+                package,
+                path,
+                language,
+                context_path,
+            } => {
+                let language = language.unwrap_or(ImplementationLanguage::Python);
                 self.get_implementation(Parameters(GetImplementationParams {
                     language: language.as_str().to_string(),
-                    package_name,
+                    package_name: package,
                     item_path: path,
                     context_path,
                 }))
                 .await
             }
-            ReadTarget::Imports => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
-                let language = language.ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "read target 'imports' requires parameter 'language'",
-                        None,
-                    )
-                })?;
-                let import_line = import_line.or_else(|| {
-                    if code_block.is_none() {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                });
+            ReadParams::Imports {
+                package,
+                language,
+                input,
+                version,
+                context_path,
+            } => {
+                let (import_line, code_block) = match input {
+                    ImportInput::Line { import_line } => (Some(import_line), None),
+                    ImportInput::Block { code_block } => (None, Some(code_block)),
+                };
                 self.resolve_imports(Parameters(
                     crate::doc_engine::types::ImportResolutionParams {
                         language: language.as_str().to_string(),
-                        package: package_name,
+                        package,
                         version,
                         import_line,
                         code_block,
@@ -821,46 +1059,50 @@ impl RustDocsMcpServer {
                 ))
                 .await
             }
-            ReadTarget::ClassMethods => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
+            ReadParams::ClassMethods {
+                package,
+                path,
+                language,
+                include_private,
+                limit,
+                context_path,
+            } => {
                 self.list_class_methods(Parameters(ListClassMethodsParams {
                     language: language
-                        .unwrap_or(ReadLanguage::Python)
+                        .unwrap_or(PythonLanguage::Python)
                         .as_str()
                         .to_string(),
-                    package_name,
+                    package_name: package,
                     item_path: path,
                     include_private,
                     include_inherited: None,
+                    limit,
                     context_path,
                 }))
                 .await
             }
-            ReadTarget::ClassMethod => {
-                let package_name =
-                    required_param(&package, "package", target.as_str())?.to_string();
-                let method_name = required_param(&method, "method", target.as_str())?.to_string();
+            ReadParams::ClassMethod {
+                package,
+                path,
+                method,
+                language,
+                context_path,
+            } => {
                 self.get_class_method(Parameters(GetClassMethodParams {
                     language: language
-                        .unwrap_or(ReadLanguage::Python)
+                        .unwrap_or(PythonLanguage::Python)
                         .as_str()
                         .to_string(),
-                    package_name,
+                    package_name: package,
                     item_path: path,
-                    method_name,
+                    method_name: method,
                     context_path,
                 }))
                 .await
             }
-            ReadTarget::CrateInfo => {
-                let name = package
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(path.trim())
-                    .to_string();
-                self.crate_info(Parameters(CrateInfoParams { name })).await
+            ReadParams::CrateInfo { package } => {
+                self.crate_info(Parameters(CrateInfoParams { name: package }))
+                    .await
             }
         }
     }
@@ -891,9 +1133,17 @@ impl RustDocsMcpServer {
             ));
         }
 
+        let search_limit = limit.unwrap_or(10);
+        if search_limit == 0 || search_limit > 100 {
+            return Err(ErrorData::invalid_params(
+                "Search limit must be between 1 and 100",
+                None,
+            ));
+        }
+
         let results = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.engine.search_crates(&query, limit.unwrap_or(10)),
+            self.engine.search_crates(&query, search_limit),
         )
         .await
         .map_err(|_| {
@@ -942,6 +1192,7 @@ impl RustDocsMcpServer {
         // Validate inputs
         validate_crate_name(&crate_name)?;
         validate_item_path(&path)?;
+        validate_crate_version(version.as_deref())?;
 
         tracing::info!(
             "MCP get_item_doc: crate={}, path={}, version={:?}",
@@ -988,6 +1239,7 @@ impl RustDocsMcpServer {
         // Validate inputs
         validate_crate_name(&crate_name)?;
         validate_item_path(&trait_path)?;
+        validate_crate_version(version.as_deref())?;
 
         let impls = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -1024,6 +1276,7 @@ impl RustDocsMcpServer {
         // Validate inputs
         validate_crate_name(&crate_name)?;
         validate_item_path(&type_path)?;
+        validate_crate_version(version.as_deref())?;
 
         let impls = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -1061,6 +1314,7 @@ impl RustDocsMcpServer {
         // Validate inputs
         validate_crate_name(&crate_name)?;
         validate_item_path(&item_path)?;
+        validate_crate_version(version.as_deref())?;
 
         // Default context lines if not provided
         let context = context_lines.unwrap_or(5);
@@ -1103,14 +1357,19 @@ impl RustDocsMcpServer {
         } = params.0;
 
         let lang_lower = language.trim().to_lowercase();
-        self.ensure_language_enabled(&lang_lower)?;
-
-        if package_name.trim().is_empty() {
-            return Err(ErrorData::invalid_params(
-                "A valid package_name is required.",
-                None,
-            ));
-        }
+        let engine_language = match lang_lower.as_str() {
+            "node" | "nodejs" | "javascript" | "typescript" => "node",
+            "python" => "python",
+            "rust" => "rust",
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("Unsupported language '{other}'"),
+                    None,
+                ));
+            }
+        };
+        self.ensure_language_enabled(engine_language)?;
+        validate_package_name(engine_language, &package_name)?;
         if item_path.trim().is_empty() || !item_path.contains('#') {
             return Err(ErrorData::invalid_params(
                 "item_path must be in the format 'path/to/file#item_name'.",
@@ -1126,7 +1385,7 @@ impl RustDocsMcpServer {
         let context = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             self.engine.get_implementation_context(
-                &language,
+                engine_language,
                 &package_name,
                 &item_path,
                 context_path.as_deref(),
@@ -1151,35 +1410,112 @@ impl RustDocsMcpServer {
         &self,
         params: Parameters<crate::doc_engine::types::ImportResolutionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let p = params.0;
+        let mut p = params.0;
+        p.language = match p.language.trim().to_ascii_lowercase().as_str() {
+            "node" | "nodejs" | "javascript" | "typescript" => "node".to_string(),
+            "python" => "python".to_string(),
+            "rust" => "rust".to_string(),
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("Unsupported language '{other}'"),
+                    None,
+                ));
+            }
+        };
         self.ensure_language_enabled(&p.language)?;
 
         // Basic validation
-        if p.language.trim().is_empty() {
-            return Err(ErrorData::invalid_params("language cannot be empty", None));
-        }
-        if p.package.trim().is_empty() {
-            return Err(ErrorData::invalid_params("package cannot be empty", None));
-        }
-        if p.import_line.is_none() && p.code_block.is_none() {
+        validate_package_name(&p.language, &p.package)?;
+        if p.import_line.is_some() == p.code_block.is_some() {
             return Err(ErrorData::invalid_params(
-                "Either import_line or code_block must be provided",
+                "Exactly one of import_line or code_block must be provided",
+                None,
+            ));
+        }
+        let input = p
+            .import_line
+            .as_deref()
+            .or(p.code_block.as_deref())
+            .expect("exactly one import input was validated");
+        if input.len() > crate::doc_engine::types::MAX_IMPORT_INPUT_BYTES {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "Import input exceeds the {} KiB limit",
+                    crate::doc_engine::types::MAX_IMPORT_INPUT_BYTES / 1024
+                ),
+                None,
+            ));
+        }
+        let line_count = input.lines().count();
+        if line_count > crate::doc_engine::types::MAX_IMPORT_LINES {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "Import input exceeds the {}-line limit",
+                    crate::doc_engine::types::MAX_IMPORT_LINES
+                ),
+                None,
+            ));
+        }
+        if p.import_line.is_some() && line_count > 1 {
+            return Err(ErrorData::invalid_params(
+                "import_line must contain exactly one line",
+                None,
+            ));
+        }
+        let estimated_work_items =
+            line_count.saturating_add(input.bytes().filter(|byte| *byte == b',').count());
+        if estimated_work_items > crate::doc_engine::types::MAX_IMPORT_WORK_ITEMS {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "Import input exceeds the {}-item processing limit",
+                    crate::doc_engine::types::MAX_IMPORT_WORK_ITEMS
+                ),
+                None,
+            ));
+        }
+        if p.language.eq_ignore_ascii_case("rust") {
+            validate_crate_version(p.version.as_deref())?;
+        } else if p.version.is_some() {
+            return Err(ErrorData::invalid_params(
+                "version is supported for Rust imports only",
                 None,
             ));
         }
 
-        let fut = self.engine.resolve_imports(&p);
-
-        let response = tokio::time::timeout(std::time::Duration::from_secs(30), fut)
-            .await
-            .map_err(|_| {
-                ErrorData::internal_error(
+        let package = p.package.clone();
+        let engine = Arc::clone(&self.engine);
+        static IMPORT_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let workers =
+            Arc::clone(IMPORT_WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))));
+        let permit = workers.try_acquire_owned().map_err(|_| {
+            ErrorData::internal_error("Import resolver is busy; retry shortly".to_string(), None)
+        })?;
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            engine.resolve_imports_sync_with_cancel(&p, Some(&worker_cancelled))
+        });
+        let joined = match tokio::time::timeout(std::time::Duration::from_secs(30), task).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(ErrorData::internal_error(
                     "Timeout resolving imports (exceeded 30s)".to_string(),
+                    None,
+                ));
+            }
+        };
+        let response = joined
+            .map_err(|e| {
+                ErrorData::internal_error(
+                    format!("Import resolution worker failed: {e}"),
                     None,
                 )
             })?
             .map_err(|e| {
-                ErrorData::internal_error(format!("Failed to resolve imports for package '{}': {e}. Ensure the package is installed and the import statement is valid.", p.package), None)
+                ErrorData::internal_error(format!("Failed to resolve imports for package '{package}': {e}. Ensure the package is installed and the import statement is valid."), None)
             })?;
 
         to_tool_result(&response, "import resolution results")
@@ -1202,6 +1538,7 @@ impl RustDocsMcpServer {
 
         // Validate inputs
         validate_crate_name(&crate_name)?;
+        validate_crate_version(version.as_deref())?;
 
         if query.trim().is_empty() {
             return Err(ErrorData::invalid_params(
@@ -1219,9 +1556,9 @@ impl RustDocsMcpServer {
 
         // Validate limit
         let search_limit = limit.unwrap_or(20);
-        if search_limit > 100 {
+        if search_limit == 0 || search_limit > 100 {
             return Err(ErrorData::invalid_params(
-                "Search limit too large (max 100)",
+                "Search limit must be between 1 and 100",
                 None,
             ));
         }
@@ -1298,12 +1635,7 @@ impl RustDocsMcpServer {
             ));
         }
 
-        if package_name.trim().is_empty() {
-            return Err(ErrorData::invalid_params(
-                "package_name cannot be empty",
-                None,
-            ));
-        }
+        validate_package_name("python", &package_name)?;
 
         if query.trim().is_empty() {
             return Err(ErrorData::invalid_params("query cannot be empty", None));
@@ -1373,6 +1705,7 @@ impl RustDocsMcpServer {
             item_path,
             include_private,
             include_inherited: _,
+            limit,
             context_path,
         } = params.0;
 
@@ -1382,15 +1715,16 @@ impl RustDocsMcpServer {
                 None,
             ));
         }
+        validate_package_name("python", &package_name)?;
 
         // Validate that item_path doesn't include package name prefix
         validate_python_item_path(&item_path, &package_name)?;
 
         let (relative_path, class_name) = parse_python_item_path(&item_path)?;
 
-        let context = std::path::PathBuf::from(context_path.as_deref().unwrap_or("."));
+        let context = self.engine.resolve_context_dir(context_path.as_deref());
 
-        let methods = self
+        let mut methods = self
             .engine
             .python_processor
             .list_class_methods(
@@ -1405,7 +1739,23 @@ impl RustDocsMcpServer {
                 ErrorData::internal_error(format!("Failed to list methods for class '{class_name}' in '{package_name}': {e}. Verify the class exists at '{relative_path}'."), None)
             })?;
 
-        to_tool_result(&methods, "class methods")
+        let total = methods.len();
+        if limit.is_some_and(|value| value == 0 || value > 100) {
+            return Err(ErrorData::invalid_params(
+                "limit must be between 1 and 100",
+                None,
+            ));
+        }
+        let cap = limit.unwrap_or(10) as usize;
+        methods.truncate(cap);
+
+        let result = json!({
+            "total": total,
+            "showing": methods.len(),
+            "methods": methods,
+        });
+
+        to_tool_result(&result, "class methods")
     }
 
     /// Get a specific method from a class
@@ -1429,13 +1779,14 @@ impl RustDocsMcpServer {
                 None,
             ));
         }
+        validate_package_name("python", &package_name)?;
 
         // Validate that item_path doesn't include package name prefix
         validate_python_item_path(&item_path, &package_name)?;
 
         let (relative_path, class_name) = parse_python_item_path(&item_path)?;
 
-        let context = std::path::PathBuf::from(context_path.as_deref().unwrap_or("."));
+        let context = self.engine.resolve_context_dir(context_path.as_deref());
 
         let method = self
             .engine
@@ -1477,6 +1828,7 @@ impl RustDocsMcpServer {
                 None,
             ));
         }
+        validate_package_name("python", &package_name)?;
 
         let mode = match search_mode.to_lowercase().as_str() {
             "name" => crate::doc_engine::python_analyzer::SearchMode::Name,
@@ -1491,11 +1843,14 @@ impl RustDocsMcpServer {
             }
         };
 
-        let context = std::path::PathBuf::from(context_path.as_deref().unwrap_or("."));
+        let context = self.engine.resolve_context_dir(context_path.as_deref());
 
         let search_limit = limit.unwrap_or(10) as usize;
-        if search_limit > 100 {
-            return Err(ErrorData::invalid_params("limit too large (max 100)", None));
+        if search_limit == 0 || search_limit > 100 {
+            return Err(ErrorData::invalid_params(
+                "limit must be between 1 and 100",
+                None,
+            ));
         }
 
         let results = self
@@ -1585,10 +1940,7 @@ impl ServerHandler for RustDocsMcpServer {
                 website_url: Some("https://github.com/labiium/dociium".to_string()),
                 icons: Some(vec![]),
             },
-            instructions: Some(
-                "Code documentation and source search for Rust, Python, and Node. Use search to find crates, symbols, code, or trait/type implementations. Use read to fetch docs, source, implementations, import resolutions, class methods, or crate metadata."
-                    .to_string(),
-            ),
+            instructions: Some(DOCIIUM_INSTRUCTIONS.to_string()),
         }
     }
 
@@ -1831,6 +2183,209 @@ mod tests {
     }
 
     #[test]
+    fn test_search_schema_is_oneof_discriminated_union() {
+        let schema = schemars::schema_for!(SearchParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let branches = value
+            .get("oneOf")
+            .and_then(|v| v.as_array())
+            .expect("search schema must be a top-level oneOf discriminated union");
+
+        let mut discriminators: Vec<String> = branches
+            .iter()
+            .map(|branch| {
+                branch
+                    .pointer("/properties/target/const")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .expect("each branch must declare a target const discriminator")
+            })
+            .collect();
+        discriminators.sort();
+
+        assert_eq!(
+            discriminators,
+            vec![
+                "code".to_string(),
+                "crates".to_string(),
+                "impls_for_type".to_string(),
+                "symbols".to_string(),
+                "trait_impls".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_schema_is_oneof_discriminated_union() {
+        let schema = schemars::schema_for!(ReadParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let branches = value
+            .get("oneOf")
+            .and_then(|v| v.as_array())
+            .expect("read schema must be a top-level oneOf discriminated union");
+
+        let mut discriminators: Vec<String> = branches
+            .iter()
+            .map(|branch| {
+                branch
+                    .pointer("/properties/target/const")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .expect("each branch must declare a target const discriminator")
+            })
+            .collect();
+        discriminators.sort();
+
+        assert_eq!(
+            discriminators,
+            vec![
+                "class_method".to_string(),
+                "class_methods".to_string(),
+                "crate_info".to_string(),
+                "implementation".to_string(),
+                "imports".to_string(),
+                "item_doc".to_string(),
+                "source".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_class_methods_schema_has_limit_field() {
+        let schema = schemars::schema_for!(ReadParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let branches = value.get("oneOf").unwrap().as_array().unwrap();
+        let class_methods_branch = branches
+            .iter()
+            .find(|b| {
+                b.pointer("/properties/target/const")
+                    .and_then(|v| v.as_str())
+                    == Some("class_methods")
+            })
+            .expect("class_methods branch must exist");
+        let props = class_methods_branch.get("properties").unwrap();
+        assert!(
+            props.get("limit").is_some(),
+            "class_methods schema must have a 'limit' field"
+        );
+    }
+
+    #[test]
+    fn read_target_language_schemas_reject_unsupported_variants() {
+        let rust_implementation = json!({
+            "target": "implementation",
+            "package": "serde",
+            "path": "src/lib.rs#Serialize",
+            "language": "rust"
+        });
+        assert!(serde_json::from_value::<ReadParams>(rust_implementation).is_err());
+
+        let node_class_methods = json!({
+            "target": "class_methods",
+            "package": "express",
+            "path": "index.js#Application",
+            "language": "node"
+        });
+        assert!(serde_json::from_value::<ReadParams>(node_class_methods).is_err());
+    }
+
+    #[test]
+    fn imports_schema_and_deserializer_require_exactly_one_input() {
+        let import_line = json!({
+            "target": "imports",
+            "package": "serde",
+            "language": "rust",
+            "import_line": "use serde::Serialize;"
+        });
+        assert!(serde_json::from_value::<ReadParams>(import_line).is_ok());
+
+        let neither = json!({
+            "target": "imports",
+            "package": "serde",
+            "language": "rust"
+        });
+        assert!(serde_json::from_value::<ReadParams>(neither).is_err());
+
+        let both = json!({
+            "target": "imports",
+            "package": "serde",
+            "language": "rust",
+            "import_line": "use serde::Serialize;",
+            "code_block": "use serde::Deserialize;"
+        });
+        assert!(serde_json::from_value::<ReadParams>(both).is_err());
+
+        let unknown = json!({
+            "target": "imports",
+            "package": "serde",
+            "language": "rust",
+            "import_line": "use serde::Serialize;",
+            "unexpected": true
+        });
+        assert!(serde_json::from_value::<ReadParams>(unknown).is_err());
+
+        let schema = serde_json::to_value(schemars::schema_for!(ReadParams)).unwrap();
+        let imports_branch = schema["oneOf"]
+            .as_array()
+            .and_then(|branches| {
+                branches.iter().find(|branch| {
+                    branch
+                        .pointer("/properties/target/const")
+                        .and_then(|v| v.as_str())
+                        == Some("imports")
+                })
+            })
+            .expect("imports schema branch");
+        let rendered = serde_json::to_string(imports_branch).unwrap();
+        assert!(
+            rendered.contains("\"oneOf\"")
+                && rendered.contains("\"required\":[\"import_line\"]")
+                && rendered.contains("\"required\":[\"code_block\"]"),
+            "imports branch must advertise mutually exclusive required input forms: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_search_branches_carry_per_target_required_fields() {
+        let schema = schemars::schema_for!(SearchParams);
+        let value = serde_json::to_value(&schema).unwrap();
+        let branches = value
+            .get("oneOf")
+            .and_then(|v| v.as_array())
+            .expect("search schema must be a top-level oneOf");
+
+        let required_for = |target: &str| -> Vec<String> {
+            let branch = branches
+                .iter()
+                .find(|b| {
+                    b.pointer("/properties/target/const")
+                        .and_then(|v| v.as_str())
+                        == Some(target)
+                })
+                .unwrap_or_else(|| panic!("missing branch for target={target}"));
+            branch
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        for t in ["symbols", "code", "trait_impls", "impls_for_type"] {
+            let req = required_for(t);
+            assert!(
+                req.contains(&"package".to_string()),
+                "target={t} branch must require `package`, got {req:?}"
+            );
+        }
+        let crates_req = required_for("crates");
+        assert!(!crates_req.contains(&"package".to_string()));
+    }
+
+    #[test]
     fn test_tool_config_filters_language_calls() {
         let python = ToolConfig::python_only();
         assert!(python.allows_language("python"));
@@ -1857,6 +2412,16 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_package_names_and_versions() {
+        assert!(validate_package_name("python", "requests").is_ok());
+        assert!(validate_package_name("python", "../requests").is_err());
+        assert!(validate_package_name("node", "@scope/package").is_ok());
+        assert!(validate_package_name("node", "../../package").is_err());
+        assert!(validate_crate_version(Some("1.0.0")).is_ok());
+        assert!(validate_crate_version(Some("../1.0.0")).is_err());
+    }
+
+    #[test]
     fn test_validate_item_path() {
         assert!(validate_item_path("std::collections::HashMap").is_ok());
         assert!(validate_item_path("HashMap").is_ok());
@@ -1865,5 +2430,21 @@ mod tests {
         assert!(validate_item_path("std::").is_err());
         assert!(validate_item_path("std::::HashMap").is_err());
         assert!(validate_item_path(&"a".repeat(1000)).is_err());
+    }
+
+    #[test]
+    fn source_language_defaults_to_rust_unless_one_language_is_enabled() {
+        assert_eq!(
+            infer_source_language(&ToolConfig::all()),
+            ReadLanguage::Rust
+        );
+        assert_eq!(
+            infer_source_language(&ToolConfig::python_only()),
+            ReadLanguage::Python
+        );
+        assert_eq!(
+            infer_source_language(&ToolConfig::node_only()),
+            ReadLanguage::Node
+        );
     }
 }

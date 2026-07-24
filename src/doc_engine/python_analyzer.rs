@@ -172,19 +172,36 @@ pub fn search_package(
     limit: usize,
 ) -> Result<Vec<SearchResult>> {
     let regex = Regex::new(pattern).context("Invalid regex pattern")?;
+    let canonical_root = std::fs::canonicalize(package_path)
+        .with_context(|| format!("Failed to resolve package root {}", package_path.display()))?;
 
-    // Collect all .py files
-    let py_files: Vec<_> = WalkDir::new(package_path)
-        .follow_links(true)
+    // Collect bounded, canonical .py files without following symlinks.
+    let mut py_files = Vec::new();
+    let mut total_bytes = 0_u64;
+    for entry in WalkDir::new(&canonical_root)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("py"))
-        .collect();
+    {
+        let canonical_file = std::fs::canonicalize(entry.path())?;
+        if !canonical_file.starts_with(&canonical_root) {
+            continue;
+        }
+        crate::doc_engine::finder::ensure_source_file_size(&canonical_file)?;
+        total_bytes = total_bytes.saturating_add(std::fs::metadata(&canonical_file)?.len());
+        if py_files.len() >= 10_000 || total_bytes > 64 * 1024 * 1024 {
+            return Err(anyhow::anyhow!(
+                "Python package exceeds search resource limits"
+            ));
+        }
+        py_files.push(canonical_file);
+    }
 
     // Process files in parallel
     let file_results: Vec<Vec<SearchResult>> = py_files
         .par_iter()
-        .filter_map(|entry| search_file(entry.path(), &regex, &search_mode).ok())
+        .filter_map(|file| search_file(file, &regex, &search_mode).ok())
         .collect();
 
     // Flatten and limit results
@@ -368,6 +385,7 @@ fn search_file(
     pattern: &Regex,
     search_mode: &SearchMode,
 ) -> Result<Vec<SearchResult>> {
+    crate::doc_engine::finder::ensure_source_file_size(file_path)?;
     let source_code = std::fs::read_to_string(file_path)?;
     let mut parser = Parser::new();
     parser

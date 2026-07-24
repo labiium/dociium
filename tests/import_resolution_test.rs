@@ -20,6 +20,32 @@ use dociium::RustDocsMcpServer;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: String,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: impl Into<String>, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let key = key.into();
+        let previous = env::var_os(&key);
+        env::set_var(&key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            env::set_var(&self.key, previous);
+        } else {
+            env::remove_var(&self.key);
+        }
+    }
+}
+
 /// Extract the first text content blob from a tool result
 fn extract_text(result: &CallToolResult) -> String {
     result
@@ -52,10 +78,10 @@ fn assert_import_response_shape(v: &serde_json::Value) {
 }
 
 /// Create a synthetic Rust crate in a fake cargo registry to test re-export resolution
-fn setup_fake_rust_crate(crate_name: &str, version: &str) -> TempDir {
+fn setup_fake_rust_crate(crate_name: &str, version: &str) -> (TempDir, EnvVarGuard) {
     let tmp = TempDir::new().unwrap();
     let cargo_home = tmp.path();
-    env::set_var("CARGO_HOME", cargo_home);
+    let guard = EnvVarGuard::set("CARGO_HOME", cargo_home);
 
     // Registry path pattern: $CARGO_HOME/registry/src/<some-registry-id>/<crate>-<version>
     let registry_dir = cargo_home
@@ -77,17 +103,17 @@ pub mod inner {
 }
 "#;
     fs::write(crate_dir.join("src").join("lib.rs"), lib_rs).unwrap();
-    tmp
+    (tmp, guard)
 }
 
 /// Prepare a synthetic Python package for resolution
-fn setup_fake_python_package(pkg_name: &str) -> TempDir {
+fn setup_fake_python_package(pkg_name: &str) -> (TempDir, EnvVarGuard) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
     // Environment variable for direct path override: DOC_PYTHON_PACKAGE_PATH_<NAME>
     let var = format!("DOC_PYTHON_PACKAGE_PATH_{}", pkg_name.to_ascii_uppercase());
-    env::set_var(&var, root.to_str().unwrap());
+    let guard = EnvVarGuard::set(var, root);
 
     // Layout:
     // root/
@@ -110,11 +136,11 @@ class Greeter:
     fs::write(pkg_dir.join("__init__.py"), init_root).unwrap();
     fs::write(sub_dir.join("__init__.py"), init_sub).unwrap();
 
-    tmp
+    (tmp, guard)
 }
 
 /// Prepare a synthetic Node package for resolution
-fn setup_fake_node_package(pkg_name: &str) -> TempDir {
+fn setup_fake_node_package(pkg_name: &str) -> (TempDir, EnvVarGuard) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -134,14 +160,15 @@ export function foo() { return "hi"; }
     fs::write(pkg_dir.join("index.js"), index_js).unwrap();
     fs::write(pkg_dir.join("foo.js"), foo_js).unwrap();
 
-    env::set_var("DOC_NODE_PACKAGE_PATH", node_modules.to_str().unwrap());
+    let guard = EnvVarGuard::set("DOC_NODE_PACKAGE_PATH", &node_modules);
 
-    tmp
+    (tmp, guard)
 }
 
 #[tokio::test]
 async fn rust_import_basic_and_reexport() -> Result<()> {
-    let _crate_tmp = setup_fake_rust_crate("mycrate", "0.1.0");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (_crate_tmp, _env) = setup_fake_rust_crate("mycrate", "0.1.0");
     let (server, _srv_tmp) = test_server().await?;
 
     let params = ImportResolutionParams {
@@ -185,7 +212,8 @@ async fn rust_import_basic_and_reexport() -> Result<()> {
 
 #[tokio::test]
 async fn python_import_from_root_and_submodule() -> Result<()> {
-    let pkg_tmp = setup_fake_python_package("mypkgpy");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (pkg_tmp, _env) = setup_fake_python_package("mypkgpy");
     let (server, _srv_tmp) = test_server().await?;
 
     // Resolve a re-exported class
@@ -252,7 +280,8 @@ import mypkgpy.sub
 
 #[tokio::test]
 async fn node_import_named_and_default_like() -> Result<()> {
-    let _pkg_tmp = setup_fake_node_package("mypkgjs");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (_pkg_tmp, _env) = setup_fake_node_package("mypkgjs");
     let (server, _srv_tmp) = test_server().await?;
 
     // Named import { foo } from "mypkgjs"
@@ -298,7 +327,8 @@ async fn node_import_named_and_default_like() -> Result<()> {
 
 #[tokio::test]
 async fn caching_effectiveness_same_request_twice() -> Result<()> {
-    let _pkg_tmp = setup_fake_node_package("cachepkg");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (_pkg_tmp, _env) = setup_fake_node_package("cachepkg");
     let (server, _tmp) = test_server().await?;
 
     let params = ImportResolutionParams {
@@ -343,7 +373,8 @@ async fn caching_effectiveness_same_request_twice() -> Result<()> {
 
 #[tokio::test]
 async fn rust_malformed_use_statement_produces_diagnostic() -> Result<()> {
-    let _crate_tmp = setup_fake_rust_crate("diagcrate", "0.1.0");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (_crate_tmp, _env) = setup_fake_rust_crate("diagcrate", "0.1.0");
     let (server, _tmp) = test_server().await?;
 
     let params = ImportResolutionParams {
@@ -396,19 +427,8 @@ async fn invalid_language_and_missing_params() -> Result<()> {
     };
     let result_err = server.resolve_imports(Parameters(bad_lang)).await;
     assert!(
-        result_err.is_ok(),
-        "Server should return structured error JSON, not tool error"
-    );
-    let json = parse_json(&result_err.unwrap());
-    assert_import_response_shape(&json);
-    assert!(
-        json.get("diagnostics")
-            .and_then(|d| d.as_array())
-            .unwrap_or(&vec![])
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(|s| s.to_lowercase().contains("unsupported")),
-        "Should include unsupported language diagnostic"
+        result_err.is_err(),
+        "Unsupported languages should fail request validation"
     );
 
     // Missing both import_line and code_block
@@ -421,7 +441,7 @@ async fn invalid_language_and_missing_params() -> Result<()> {
         context_path: None,
     };
     let res = server.resolve_imports(Parameters(missing)).await;
-    // The server currently validates either import_line or code_block required; expecting error
+    // Exactly one input form is required.
     assert!(
         res.is_err(),
         "Expected error when both import_line and code_block absent"
@@ -432,7 +452,8 @@ async fn invalid_language_and_missing_params() -> Result<()> {
 
 #[tokio::test]
 async fn python_malformed_from_statement() -> Result<()> {
-    let pkg_tmp = setup_fake_python_package("badpy");
+    let _env_lock = ENV_LOCK.lock().await;
+    let (pkg_tmp, _env) = setup_fake_python_package("badpy");
     let (server, _tmp) = test_server().await?;
 
     let params = ImportResolutionParams {
@@ -468,9 +489,10 @@ async fn python_malformed_from_statement() -> Result<()> {
 
 #[tokio::test]
 async fn batch_mixed_languages_independent() -> Result<()> {
+    let _env_lock = ENV_LOCK.lock().await;
     // Only verifying Rust + Node independence by separate calls
-    let _rust_tmp = setup_fake_rust_crate("mixcrate", "0.1.0");
-    let _node_tmp = setup_fake_node_package("mixpkg");
+    let (_rust_tmp, _rust_env) = setup_fake_rust_crate("mixcrate", "0.1.0");
+    let (_node_tmp, _node_env) = setup_fake_node_package("mixpkg");
 
     let (server, _tmp) = test_server().await?;
 

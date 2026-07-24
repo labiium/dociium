@@ -89,17 +89,23 @@ Direct CLI subcommands remain available for manual use.
 
 `read` targets: `item_doc`, `source`, `implementation`, `imports`, `class_methods`, `class_method`, `crate_info`.
 
-Default routing is part of the contract:
-- `search` defaults to `code` when `language` is `python`
-- `search` defaults to `symbols` when `package` is set
-- `search` defaults to `crates` otherwise
-- `read` target `source` defaults to `rust`
-- `read` target `implementation`, `class_methods`, and `class_method` default to `python`
-- `read` target `crate_info` uses `package` when provided, otherwise `path`
+Routing is explicit: always provide `target`. `read` target `source` defaults to
+Rust unless the server is running in a single-language mode; implementation and
+Python introspection targets default to Python.
 
 Specialized language operations are routed through those two tools. For
 example, Python semantic search is `search` with target `code`, and Rust item
 documentation is `read` with target `item_doc`.
+
+### Version 2 MCP/API migration
+
+Version 2 makes the `search` and `read` wire schemas strict tagged unions.
+Every request must include an explicit `target`, and target-specific fields
+must be used exactly as documented. Python semantic search no longer sends a
+`language` field because `target: "code"` identifies the language. The public
+Rust `SearchParams` and `ReadParams` types also changed to match the wire
+schema; downstream Rust callers must migrate their struct construction to the
+corresponding enum variant.
 
 ---
 
@@ -124,7 +130,6 @@ dociium semantic-search requests "create session with retry logic"
   "params": {
     "name": "search",
     "arguments": {
-      "language": "python",
       "target": "code",
       "package": "requests",
       "query": "send authenticated http request",

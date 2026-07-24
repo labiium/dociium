@@ -13,6 +13,7 @@ use lru::LruCache;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -130,7 +131,7 @@ impl DocEngine {
         base.join(candidate)
     }
 
-    fn resolve_context_dir(&self, context_path: Option<&str>) -> PathBuf {
+    pub(crate) fn resolve_context_dir(&self, context_path: Option<&str>) -> PathBuf {
         context_path
             .map(|p| self.normalize_context_path(p))
             .unwrap_or_else(|| self.default_context_dir())
@@ -457,16 +458,92 @@ impl DocEngine {
         &self,
         params: &crate::doc_engine::types::ImportResolutionParams,
     ) -> Result<crate::doc_engine::types::ImportResolutionResponse> {
+        self.resolve_imports_sync(params)
+    }
+
+    pub(crate) fn resolve_imports_sync(
+        &self,
+        params: &crate::doc_engine::types::ImportResolutionParams,
+    ) -> Result<crate::doc_engine::types::ImportResolutionResponse> {
+        self.resolve_imports_sync_with_cancel(params, None)
+    }
+
+    pub(crate) fn resolve_imports_sync_with_cancel(
+        &self,
+        params: &crate::doc_engine::types::ImportResolutionParams,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<crate::doc_engine::types::ImportResolutionResponse> {
         use crate::doc_engine::types::{
             ImportResolutionResponse, ImportResolutionResult, ImportResolutionStatus,
-            ImportSymbolLocation,
+            ImportSymbolLocation, MAX_IMPORT_INPUT_BYTES, MAX_IMPORT_LINES, MAX_IMPORT_RESULTS,
+            MAX_IMPORT_WORK_ITEMS,
         };
         use std::collections::{HashMap, HashSet, VecDeque};
         use std::time::{Duration, Instant};
 
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let check_budget = || -> Result<()> {
+            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                anyhow::bail!("Import resolution was cancelled");
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("Import resolution exceeded its processing deadline");
+            }
+            Ok(())
+        };
+
+        check_budget()?;
+        if params.import_line.is_some() == params.code_block.is_some() {
+            anyhow::bail!("Provide exactly one of import_line or code_block");
+        }
+        let input = params
+            .import_line
+            .as_deref()
+            .or(params.code_block.as_deref())
+            .expect("exactly one import input was validated");
+        if input.len() > MAX_IMPORT_INPUT_BYTES {
+            anyhow::bail!(
+                "Import input exceeds the {} KiB limit",
+                MAX_IMPORT_INPUT_BYTES / 1024
+            );
+        }
+        let line_count = input.lines().count();
+        if line_count > MAX_IMPORT_LINES {
+            anyhow::bail!("Import input exceeds the {MAX_IMPORT_LINES}-line limit");
+        }
+        if params.import_line.is_some() && line_count > 1 {
+            anyhow::bail!("import_line must contain exactly one line");
+        }
+        let estimated_work_items =
+            line_count.saturating_add(input.bytes().filter(|byte| *byte == b',').count());
+        if estimated_work_items > MAX_IMPORT_WORK_ITEMS {
+            anyhow::bail!("Import input exceeds the {MAX_IMPORT_WORK_ITEMS}-item processing limit");
+        }
+        match params.language.as_str() {
+            "rust" => {
+                crate::doc_engine::finder::validate_rust_crate_name(&params.package)?;
+                if let Some(version) = &params.version {
+                    crate::doc_engine::finder::validate_rust_version(version)?;
+                }
+            }
+            "python" => {
+                crate::doc_engine::finder::validate_python_package_name(&params.package)?;
+                if params.version.is_some() {
+                    anyhow::bail!("version is supported only for Rust imports");
+                }
+            }
+            "node" => {
+                crate::doc_engine::finder::validate_node_package_name(&params.package)?;
+                if params.version.is_some() {
+                    anyhow::bail!("version is supported only for Rust imports");
+                }
+            }
+            other => anyhow::bail!("Unsupported language '{other}'"),
+        }
+
         // ------------------------------------------------------------------
         // Bounded LRU + TTL cache for import resolution (per-process).
-        // Key: language::package::import_line (trimmed).
+        // Key: language::package::resolved-root-or-version::import-line.
         // Capacity: 512 entries. TTL: 5 minutes.
         // Eviction policy: remove least-recently-used (front of deque) when full.
         // ------------------------------------------------------------------
@@ -596,6 +673,21 @@ impl DocEngine {
         if import_lines.is_empty() {
             diagnostics.push("No import lines detected.".to_string());
         }
+        let mut work_items = import_lines.len();
+        if work_items > MAX_IMPORT_WORK_ITEMS {
+            anyhow::bail!("Import input exceeds the {MAX_IMPORT_WORK_ITEMS}-item processing limit");
+        }
+        let mut result_count = 0_usize;
+        fn reserve_results(result_count: &mut usize, additional: usize) -> Result<()> {
+            use crate::doc_engine::types::MAX_IMPORT_RESULTS;
+
+            let next = result_count.saturating_add(additional);
+            if next > MAX_IMPORT_RESULTS {
+                anyhow::bail!("Import resolution exceeds the {MAX_IMPORT_RESULTS}-result limit");
+            }
+            *result_count = next;
+            Ok(())
+        }
 
         // Removed unused cache_key closure (LRU cache handles key construction internally)
 
@@ -618,18 +710,31 @@ impl DocEngine {
                 };
                 let crate_root =
                     crate::doc_engine::finder::find_rust_crate_path(&params.package, &version)?;
+                let source_root = crate_root.join("src");
+                let module_root = if source_root.is_dir() {
+                    let canonical_source_root = std::fs::canonicalize(&source_root)?;
+                    if !canonical_source_root.starts_with(&crate_root) {
+                        anyhow::bail!("Rust source root escapes the crate root");
+                    }
+                    canonical_source_root
+                } else {
+                    crate_root.clone()
+                };
+                let rust_cache_scope = format!("{version}::{}", crate_root.to_string_lossy());
 
                 // Simple re-export index (file -> Vec<(public symbol, target path string)>)
                 let mut reexport_cache: HashMap<std::path::PathBuf, Vec<(String, String)>> =
                     HashMap::new();
 
                 for raw in import_lines {
-                    if let Some(cached) =
-                        cache_mutex
-                            .lock()
-                            .unwrap()
-                            .get("rust", &params.package, "", &raw)
-                    {
+                    check_budget()?;
+                    if let Some(cached) = cache_mutex.lock().unwrap().get(
+                        "rust",
+                        &params.package,
+                        &rust_cache_scope,
+                        &raw,
+                    ) {
+                        reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
                     }
@@ -653,7 +758,7 @@ impl DocEngine {
                         cache_mutex.lock().unwrap().insert(
                             "rust",
                             &params.package,
-                            "",
+                            &rust_cache_scope,
                             &raw,
                             resolution.clone(),
                         );
@@ -698,18 +803,31 @@ impl DocEngine {
                             items.push((modules.to_vec(), last[0].clone()));
                         }
                     }
+                    work_items = work_items.saturating_add(items.len());
+                    if work_items > MAX_IMPORT_WORK_ITEMS {
+                        anyhow::bail!(
+                            "Import input exceeds the {MAX_IMPORT_WORK_ITEMS}-item processing limit"
+                        );
+                    }
 
                     // Resolve each item
                     for (module_segments, symbol) in items {
+                        check_budget()?;
                         resolution.requested_symbols.push(symbol.clone());
+                        let module_segments = if module_segments.first() == Some(&params.package) {
+                            &module_segments[1..]
+                        } else {
+                            &module_segments
+                        };
                         let (file_path_opt, _) =
-                            Self::resolve_rust_module_file(&crate_root, &module_segments);
+                            Self::resolve_rust_module_file(&module_root, module_segments)?;
                         if let Some(file_path) = file_path_opt {
                             // gather symbol + re-export traversal
                             let mut found_any = false;
                             let mut visited_files = HashSet::new();
                             let mut queue: Vec<String> = vec![symbol.clone()];
                             while let Some(sym) = queue.pop() {
+                                check_budget()?;
                                 // direct search
                                 let locs = Self::search_rust_symbols_in_file(
                                     &file_path,
@@ -717,6 +835,11 @@ impl DocEngine {
                                 )?;
                                 if !locs.is_empty() {
                                     for (s, line_no, kind) in locs {
+                                        if resolution.resolved.len() >= MAX_IMPORT_RESULTS {
+                                            anyhow::bail!(
+                                                "Import resolution exceeds the {MAX_IMPORT_RESULTS}-result limit"
+                                            );
+                                        }
                                         found_any = true;
                                         resolution.resolved.push(ImportSymbolLocation {
                                             symbol: s,
@@ -752,7 +875,7 @@ impl DocEngine {
                                         if !segs.is_empty() {
                                             let (mods, last) = segs.split_at(segs.len() - 1);
                                             let (file_candidate, _) =
-                                                Self::resolve_rust_module_file(&crate_root, mods);
+                                                Self::resolve_rust_module_file(&module_root, mods)?;
                                             if let Some(fc) = file_candidate {
                                                 queue.push(last[0].clone());
                                                 if fc != file_path {
@@ -762,6 +885,13 @@ impl DocEngine {
                                                     )
                                                     .unwrap_or_default();
                                                     for (s2, l2, k2) in locs2 {
+                                                        if resolution.resolved.len()
+                                                            >= MAX_IMPORT_RESULTS
+                                                        {
+                                                            anyhow::bail!(
+                                                                "Import resolution exceeds the {MAX_IMPORT_RESULTS}-result limit"
+                                                            );
+                                                        }
                                                         found_any = true;
                                                         resolution.resolved.push(ImportSymbolLocation {
                                                             symbol: s2,
@@ -809,10 +939,11 @@ impl DocEngine {
                         }
                     }
 
+                    reserve_results(&mut result_count, resolution.resolved.len())?;
                     cache_mutex.lock().unwrap().insert(
                         "rust",
                         &params.package,
-                        "",
+                        &rust_cache_scope,
                         &raw,
                         resolution.clone(),
                     );
@@ -822,19 +953,21 @@ impl DocEngine {
             "python" => {
                 // Root resolution
                 let context_dir = self.resolve_context_dir(params.context_path.as_deref());
-                let context_key = context_dir.to_string_lossy().to_string();
                 let package_root =
                     crate::doc_engine::finder::find_python_package_path_with_context(
                         &params.package,
                         Some(&context_dir),
                     )?;
+                let context_key = package_root.to_string_lossy().to_string();
                 for raw in import_lines {
+                    check_budget()?;
                     if let Some(cached) = cache_mutex.lock().unwrap().get(
                         "python",
                         &params.package,
                         &context_key,
                         &raw,
                     ) {
+                        reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
                     }
@@ -859,14 +992,21 @@ impl DocEngine {
                                     .map(|s| s.trim().to_string())
                                     .filter(|s| !s.is_empty())
                                     .collect();
+                                work_items = work_items.saturating_add(symbols.len());
+                                if work_items > MAX_IMPORT_WORK_ITEMS {
+                                    anyhow::bail!(
+                                        "Import input exceeds the {MAX_IMPORT_WORK_ITEMS}-item processing limit"
+                                    );
+                                }
                                 let mod_segs: Vec<&str> =
                                     module_part.split('.').filter(|s| !s.is_empty()).collect();
                                 resolution.module_path =
                                     mod_segs.iter().map(|s| s.to_string()).collect();
                                 // Build path
                                 let (file_path, is_pkg) =
-                                    Self::python_module_to_file(&package_root, &mod_segs);
+                                    Self::python_module_to_file(&package_root, &mod_segs)?;
                                 for sym in &symbols {
+                                    check_budget()?;
                                     resolution.requested_symbols.push(sym.clone());
                                     if let Some((fp, is_pkg)) =
                                         file_path.clone().map(|p| (p, is_pkg))
@@ -933,7 +1073,7 @@ impl DocEngine {
                             resolution.module_path = segs.iter().map(|s| s.to_string()).collect();
                             // Just resolve file; no specific symbols
                             let (file_path, _is_pkg) =
-                                Self::python_module_to_file(&package_root, &segs);
+                                Self::python_module_to_file(&package_root, &segs)?;
                             if let Some(fp) = file_path {
                                 resolution.resolved.push(ImportSymbolLocation {
                                     symbol: segs.last().unwrap().to_string(),
@@ -965,6 +1105,7 @@ impl DocEngine {
                             .diagnostics
                             .push("Unsupported python import form".into());
                     }
+                    reserve_results(&mut result_count, resolution.resolved.len())?;
                     cache_mutex.lock().unwrap().insert(
                         "python",
                         &params.package,
@@ -978,11 +1119,11 @@ impl DocEngine {
             "node" => {
                 // Determine root (reuse finder)
                 let context_dir = self.resolve_context_dir(params.context_path.as_deref());
-                let context_key = context_dir.to_string_lossy().to_string();
                 let package_root = crate::doc_engine::finder::find_node_package_path(
                     &params.package,
                     &context_dir,
                 )?;
+                let context_key = package_root.to_string_lossy().to_string();
                 // Precompile regexes once outside the per-line loop (Clippy: regex_creation_in_loops)
                 let import_re = regex::Regex::new(
                     r#"^import\s+(?P<what>[\s\*\{\}\w,]*?)\s+from\s+["'](?P<mod>[^"']+)["']"#,
@@ -991,12 +1132,14 @@ impl DocEngine {
                 let simple_import_re =
                     regex::Regex::new(r#"^import\s+["'](?P<mod>[^"']+)["'];?"#).unwrap();
                 for raw in import_lines {
+                    check_budget()?;
                     if let Some(cached) =
                         cache_mutex
                             .lock()
                             .unwrap()
                             .get("node", &params.package, &context_key, &raw)
                     {
+                        reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
                     }
@@ -1019,30 +1162,40 @@ impl DocEngine {
                         let module_path: &str = caps.name("mod").unwrap().as_str();
                         let what_raw = caps.name("what").unwrap().as_str().trim();
                         let (file_path, is_dir) =
-                            Self::node_module_to_file(&package_root, module_path);
+                            Self::node_module_to_file(&package_root, &params.package, module_path)?;
                         if what_raw.starts_with('{') && what_raw.ends_with('}') {
                             // Named imports
-                            for sym in what_raw
+                            let symbols: Vec<&str> = what_raw
                                 .trim_start_matches('{')
                                 .trim_end_matches('}')
                                 .split(',')
-                            {
-                                let s = sym.trim();
-                                if s.is_empty() {
-                                    continue;
-                                }
+                                .map(str::trim)
+                                .filter(|symbol| !symbol.is_empty())
+                                .collect();
+                            work_items = work_items.saturating_add(symbols.len());
+                            if work_items > MAX_IMPORT_WORK_ITEMS {
+                                anyhow::bail!(
+                                    "Import input exceeds the {MAX_IMPORT_WORK_ITEMS}-item processing limit"
+                                );
+                            }
+                            let symbol_locations = if let Some(file) = file_path.as_deref() {
+                                Self::search_node_symbols_in_file(file, &symbols)?
+                            } else {
+                                HashMap::new()
+                            };
+                            for s in symbols {
+                                check_budget()?;
                                 resolution.requested_symbols.push(s.to_string());
                                 if let Some(fp) = file_path.clone() {
-                                    let loc = Self::search_node_symbol(&fp, s).unwrap_or(None);
-                                    if let Some((line, kind)) = loc {
+                                    if let Some((line, kind)) = symbol_locations.get(s) {
                                         resolution.resolved.push(ImportSymbolLocation {
                                             symbol: s.to_string(),
                                             file: fp.to_string_lossy().into(),
-                                            line,
+                                            line: *line,
                                             column: 1,
                                             end_line: None,
                                             end_column: None,
-                                            kind: Some(kind),
+                                            kind: Some(kind.clone()),
                                             status: ImportResolutionStatus::Resolved,
                                             note: if is_dir {
                                                 Some("directory index (index.js/ts)".into())
@@ -1143,8 +1296,11 @@ impl DocEngine {
                         let re2 = &simple_import_re;
                         if let Some(caps) = re2.captures(&raw) {
                             let module_path = caps.name("mod").unwrap().as_str();
-                            let (file_path, is_dir) =
-                                Self::node_module_to_file(&package_root, module_path);
+                            let (file_path, is_dir) = Self::node_module_to_file(
+                                &package_root,
+                                &params.package,
+                                module_path,
+                            )?;
                             if let Some(fp) = file_path {
                                 resolution.resolved.push(ImportSymbolLocation {
                                     symbol: module_path.to_string(),
@@ -1180,6 +1336,7 @@ impl DocEngine {
                             .diagnostics
                             .push("Unsupported Node import form".into());
                     }
+                    reserve_results(&mut result_count, resolution.resolved.len())?;
                     cache_mutex.lock().unwrap().insert(
                         "node",
                         &params.package,
@@ -1210,37 +1367,33 @@ impl DocEngine {
     fn resolve_rust_module_file(
         crate_root: &std::path::Path,
         segments: &[String],
-    ) -> (Option<std::path::PathBuf>, bool) {
+    ) -> Result<(Option<std::path::PathBuf>, bool)> {
+        if segments.iter().any(|segment| {
+            segment.is_empty()
+                || !segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) {
+            anyhow::bail!("Invalid Rust module path");
+        }
         if segments.is_empty() {
-            let lib_rs = crate_root.join("lib.rs");
-            if lib_rs.is_file() {
-                return (Some(lib_rs), true);
+            if let Ok(lib_rs) =
+                crate::doc_engine::finder::resolve_package_file(crate_root, "lib.rs")
+            {
+                return Ok((Some(lib_rs), true));
             }
         }
-        let mut path = crate_root.to_path_buf();
-        for seg in segments {
-            path = path.join(seg);
+        let relative = segments.join("/");
+        let direct = format!("{relative}.rs");
+        if let Ok(direct_rs) = crate::doc_engine::finder::resolve_package_file(crate_root, &direct)
+        {
+            return Ok((Some(direct_rs), true));
         }
-        let direct_rs = path.with_extension("rs");
-        if direct_rs.is_file() {
-            return (Some(direct_rs), true);
+        let module = format!("{relative}/mod.rs");
+        if let Ok(mod_rs) = crate::doc_engine::finder::resolve_package_file(crate_root, &module) {
+            return Ok((Some(mod_rs), true));
         }
-        let mod_rs = path.join("mod.rs");
-        if mod_rs.is_file() {
-            return (Some(mod_rs), true);
-        }
-        // Fallback: last existing ancestor
-        let mut ancestor = path.clone();
-        while ancestor != *crate_root {
-            if ancestor.is_file() {
-                return (Some(ancestor), false);
-            }
-            ancestor = ancestor
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| crate_root.to_path_buf());
-        }
-        (None, false)
+        Ok((None, false))
     }
 
     /// Search for given Rust symbols in a file, returning (symbol, line, kind).
@@ -1248,6 +1401,7 @@ impl DocEngine {
         path: &std::path::Path,
         symbols: &[String],
     ) -> Result<Vec<(String, u32, Option<String>)>> {
+        crate::doc_engine::finder::ensure_source_file_size(path)?;
         let content = std::fs::read_to_string(path)?;
         let mut out = Vec::new();
         for sym in symbols {
@@ -1278,6 +1432,7 @@ impl DocEngine {
     /// Returns Vec of (public_symbol, target_full_path).
     fn scan_rust_reexports(file: &std::path::Path) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
+        crate::doc_engine::finder::ensure_source_file_size(file)?;
         if let Ok(content) = std::fs::read_to_string(file) {
             // Pattern: pub use foo::bar::Baz;
             let re = Regex::new(r"(?m)^\s*pub\s+use\s+([A-Za-z0-9_:]+)::([A-Za-z0-9_]+)\s*;")?;
@@ -1295,32 +1450,59 @@ impl DocEngine {
     fn python_module_to_file(
         package_root: &std::path::Path,
         segments: &[&str],
-    ) -> (Option<std::path::PathBuf>, bool) {
+    ) -> Result<(Option<std::path::PathBuf>, bool)> {
+        if segments.iter().any(|segment| {
+            segment.is_empty()
+                || !segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) {
+            anyhow::bail!("Invalid Python module path");
+        }
+        if package_root.is_file() {
+            return Ok((Some(std::fs::canonicalize(package_root)?), false));
+        }
+        let package_dir_name = package_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.replace('-', "_"));
+        let segments = if segments.first().is_some_and(|segment| {
+            package_dir_name
+                .as_deref()
+                .is_some_and(|name| segment.replace('-', "_") == name)
+        }) {
+            &segments[1..]
+        } else {
+            segments
+        };
+
         if segments.is_empty() {
-            // root package __init__.py
-            let init_py = package_root.join("__init__.py");
-            if init_py.is_file() {
-                return (Some(init_py), true);
+            if let Ok(init_py) =
+                crate::doc_engine::finder::resolve_package_file(package_root, "__init__.py")
+            {
+                return Ok((Some(init_py), true));
             }
-            return (None, false);
+            return Ok((None, false));
         }
-        let mut path = package_root.to_path_buf();
-        for s in segments {
-            path = path.join(s);
+        let relative = segments.join("/");
+        let module_file = format!("{relative}.py");
+        if let Ok(file_py) =
+            crate::doc_engine::finder::resolve_package_file(package_root, &module_file)
+        {
+            return Ok((Some(file_py), false));
         }
-        let file_py = path.with_extension("py");
-        if file_py.is_file() {
-            return (Some(file_py), false);
+        let init_file = format!("{relative}/__init__.py");
+        if let Ok(init_py) =
+            crate::doc_engine::finder::resolve_package_file(package_root, &init_file)
+        {
+            return Ok((Some(init_py), true));
         }
-        let init_py = path.join("__init__.py");
-        if init_py.is_file() {
-            return (Some(init_py), true);
-        }
-        (None, false)
+        Ok((None, false))
     }
 
     /// Heuristic Python symbol search: looks for class / def definitions.
     fn search_python_symbol(file: &std::path::Path, symbol: &str) -> Result<Option<(u32, String)>> {
+        crate::doc_engine::finder::ensure_source_file_size(file)?;
         let content = match std::fs::read_to_string(file) {
             Ok(c) => c,
             Err(_) => return Ok(None),
@@ -1335,89 +1517,117 @@ impl DocEngine {
             let line = content[..m.start()].lines().count() as u32 + 1;
             return Ok(Some((line, "function".into())));
         }
+        if let Some(line) = Self::python_all_export_line(&content, symbol)? {
+            return Ok(Some((line, "export".into())));
+        }
         Ok(None)
+    }
+
+    fn python_all_export_line(content: &str, symbol: &str) -> Result<Option<u32>> {
+        let all_re = Regex::new(r"(?ms)^__all__\s*=\s*\[(?P<items>.*?)\]")?;
+        let Some(items) = all_re
+            .captures(content)
+            .and_then(|captures| captures.name("items"))
+        else {
+            return Ok(None);
+        };
+        let symbol_re = Regex::new(&format!(r#"[\"']{}[\"']"#, regex::escape(symbol)))?;
+        let Some(found) = symbol_re.find(items.as_str()) else {
+            return Ok(None);
+        };
+        let offset = items.start() + found.start();
+        Ok(Some(
+            content[..offset]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count() as u32
+                + 1,
+        ))
     }
 
     /// Resolve a Node (ESM) module path to a concrete file (js/ts) or directory index.
     /// Returns (file_path, is_directory_index).
     fn node_module_to_file(
         package_root: &std::path::Path,
+        package_name: &str,
         module_path: &str,
-    ) -> (Option<std::path::PathBuf>, bool) {
-        // Strip possible leading ./ or /
-        let rel = module_path.trim_start_matches("./").trim_start_matches('/');
-        let base = package_root.join(rel);
-        if base.is_file() {
-            return (Some(base), false);
+    ) -> Result<(Option<std::path::PathBuf>, bool)> {
+        let module = module_path.trim();
+        let rel = if module == package_name {
+            ""
+        } else if let Some(subpath) = module.strip_prefix(&format!("{package_name}/")) {
+            subpath
+        } else {
+            module.strip_prefix("./").unwrap_or(module)
+        };
+        if rel.starts_with('/')
+            || rel.starts_with("../")
+            || rel.split('/').any(|segment| segment == "..")
+        {
+            anyhow::bail!("Invalid Node module path");
         }
-        // Try explicit extensions
-        for ext in &["js", "ts", "mjs", "cjs"] {
-            let candidate = base.with_extension(ext);
-            if candidate.is_file() {
-                return (Some(candidate), false);
+        if !rel.is_empty() {
+            if let Ok(base) = crate::doc_engine::finder::resolve_package_file(package_root, rel) {
+                return Ok((Some(base), false));
             }
         }
-        // Try directory index
-        if base.is_dir() {
+        for ext in &["js", "ts", "mjs", "cjs"] {
+            let candidate = if rel.is_empty() {
+                format!("index.{ext}")
+            } else {
+                format!("{rel}.{ext}")
+            };
+            if let Ok(file) =
+                crate::doc_engine::finder::resolve_package_file(package_root, &candidate)
+            {
+                return Ok((Some(file), rel.is_empty()));
+            }
+        }
+        if !rel.is_empty() {
             for ix in &["index.ts", "index.js", "index.mjs", "index.cjs"] {
-                let candidate = base.join(ix);
-                if candidate.is_file() {
-                    return (Some(candidate), true);
+                let candidate = format!("{rel}/{ix}");
+                if let Ok(file) =
+                    crate::doc_engine::finder::resolve_package_file(package_root, &candidate)
+                {
+                    return Ok((Some(file), true));
                 }
             }
         }
-        (None, false)
+        Ok((None, false))
     }
 
     /// Heuristic Node symbol search for exported entities.
     fn search_node_symbol(file: &std::path::Path, symbol: &str) -> Result<Option<(u32, String)>> {
+        Ok(Self::search_node_symbols_in_file(file, &[symbol])?.remove(symbol))
+    }
+
+    fn search_node_symbols_in_file(
+        file: &std::path::Path,
+        symbols: &[&str],
+    ) -> Result<HashMap<String, (u32, String)>> {
+        crate::doc_engine::finder::ensure_source_file_size(file)?;
         let content = match std::fs::read_to_string(file) {
             Ok(c) => c,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(HashMap::new()),
         };
-        let patterns = vec![
-            (
-                format!(r"(?m)^export\s+class\s+{}\b", regex::escape(symbol)),
-                "class",
-            ),
-            (
-                format!(r"(?m)^export\s+function\s+{}\b", regex::escape(symbol)),
-                "function",
-            ),
-            (
-                format!(r"(?m)^export\s+const\s+{}\b", regex::escape(symbol)),
-                "const",
-            ),
-            (
-                format!(r"(?m)^export\s+let\s+{}\b", regex::escape(symbol)),
-                "var",
-            ),
-            (
-                format!(r"(?m)^export\s+var\s+{}\b", regex::escape(symbol)),
-                "var",
-            ),
-            (
-                format!(r"(?m)^class\s+{}\b", regex::escape(symbol)),
-                "class",
-            ),
-            (
-                format!(r"(?m)^function\s+{}\b", regex::escape(symbol)),
-                "function",
-            ),
-            (
-                format!(r"(?m)^const\s+{}\b", regex::escape(symbol)),
-                "const",
-            ),
-        ];
-        for (pat, kind) in patterns {
-            if let Ok(re) = Regex::new(&pat) {
-                if let Some(m) = re.find(&content) {
-                    let line = content[..m.start()].lines().count() as u32 + 1;
-                    return Ok(Some((line, kind.into())));
-                }
+        let requested: HashSet<&str> = symbols.iter().copied().collect();
+        let declaration = Regex::new(
+            r"(?m)^\s*(?:export\s+)?(?P<kind>class|function|const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\b",
+        )?;
+        let mut found = HashMap::new();
+        for captures in declaration.captures_iter(&content) {
+            let name = captures.name("name").expect("name capture").as_str();
+            if requested.contains(name) && !found.contains_key(name) {
+                let matched = captures.get(0).expect("full declaration capture");
+                let line = content[..matched.start()].lines().count() as u32 + 1;
+                let kind = match captures.name("kind").expect("kind capture").as_str() {
+                    "let" | "var" => "var",
+                    other => other,
+                };
+                found.insert(name.to_string(), (line, kind.to_string()));
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// Get implementation context from a local environment for various languages.
@@ -1815,6 +2025,63 @@ mod tests {
         assert_eq!(docs.version, "1.0.0");
     }
 
+    #[test]
+    fn python_module_resolution_accepts_package_qualified_paths() {
+        let temp = tempdir().unwrap();
+        let package_root = temp.path().join("pytestlab");
+        let measurements = package_root.join("measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(package_root.join("__init__.py"), "__all__ = []\n").unwrap();
+        std::fs::write(measurements.join("__init__.py"), "__all__ = []\n").unwrap();
+
+        let (root, root_is_package) =
+            DocEngine::python_module_to_file(&package_root, &["pytestlab"]).unwrap();
+        assert_eq!(
+            root,
+            Some(std::fs::canonicalize(package_root.join("__init__.py")).unwrap())
+        );
+        assert!(root_is_package);
+
+        let (nested, nested_is_package) =
+            DocEngine::python_module_to_file(&package_root, &["pytestlab", "measurements"])
+                .unwrap();
+        assert_eq!(
+            nested,
+            Some(std::fs::canonicalize(measurements.join("__init__.py")).unwrap())
+        );
+        assert!(nested_is_package);
+    }
+
+    #[test]
+    fn python_symbol_resolution_honors_public_all_exports() {
+        let temp = tempdir().unwrap();
+        let init = temp.path().join("__init__.py");
+        std::fs::write(
+            &init,
+            concat!(
+                "__all__ = [\n",
+                "    \"Bench\",\n",
+                "    'MeasurementSession',\n",
+                "]\n",
+                "# NotExported is only mentioned outside __all__.\n",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            DocEngine::search_python_symbol(&init, "Bench").unwrap(),
+            Some((2, "export".to_string()))
+        );
+        assert_eq!(
+            DocEngine::search_python_symbol(&init, "MeasurementSession").unwrap(),
+            Some((3, "export".to_string()))
+        );
+        assert_eq!(
+            DocEngine::search_python_symbol(&init, "NotExported").unwrap(),
+            None
+        );
+    }
+
     #[cfg(feature = "integration-tests")]
     struct CargoHomeGuard(Option<String>);
 
@@ -1862,9 +2129,13 @@ mod tests {
         (temp, guard)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[cfg(feature = "integration-tests")]
+    #[allow(clippy::await_holding_lock)]
     async fn get_item_doc_from_local_sources() {
+        let _env_lock = crate::doc_engine::finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, _guard) = setup_crate();
         let cache_dir = tempdir().unwrap();
         let engine = DocEngine::new(cache_dir.path()).await.unwrap();
@@ -1875,5 +2146,72 @@ mod tests {
         assert_eq!(doc.kind, "struct");
         assert_eq!(doc.rendered_markdown, "Example struct");
         assert!(dir.path().join("registry").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "integration-tests")]
+    #[allow(clippy::await_holding_lock)]
+    async fn rust_import_cache_is_scoped_by_version_and_root() {
+        let _env_lock = crate::doc_engine::finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cargo_home = tempdir().unwrap();
+        let _guard = CargoHomeGuard::set(cargo_home.path());
+        let registry = cargo_home.path().join("registry/src/test-reg");
+        for version in ["1.0.0", "2.0.0"] {
+            let source_dir = registry.join(format!("demo-{version}/src"));
+            fs::create_dir_all(&source_dir).unwrap();
+            fs::write(source_dir.join("lib.rs"), "pub struct Marker;\n").unwrap();
+        }
+
+        let cache_dir = tempdir().unwrap();
+        let engine = DocEngine::new(cache_dir.path()).await.unwrap();
+        let resolve = |version: &str| crate::doc_engine::types::ImportResolutionParams {
+            language: "rust".to_string(),
+            package: "demo".to_string(),
+            version: Some(version.to_string()),
+            import_line: Some("use demo::Marker;".to_string()),
+            code_block: None,
+            context_path: None,
+        };
+
+        let first = engine.resolve_imports(&resolve("1.0.0")).await.unwrap();
+        let second = engine.resolve_imports(&resolve("2.0.0")).await.unwrap();
+        let first_file = &first.results[0].resolved[0].file;
+        let second_file = &second.results[0].resolved[0].file;
+        assert!(first_file.contains("demo-1.0.0"));
+        assert!(second_file.contains("demo-2.0.0"));
+        assert_ne!(first_file, second_file);
+    }
+
+    #[cfg(all(feature = "integration-tests", unix))]
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn rust_import_rejects_symlinked_source_root_escape() {
+        let _env_lock = crate::doc_engine::finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cargo_home = tempdir().unwrap();
+        let _guard = CargoHomeGuard::set(cargo_home.path());
+        let crate_root = cargo_home.path().join("registry/src/test-reg/escape-1.0.0");
+        let external_source = cargo_home.path().join("external-source");
+        fs::create_dir_all(&crate_root).unwrap();
+        fs::create_dir_all(&external_source).unwrap();
+        fs::write(external_source.join("lib.rs"), "pub struct Marker;\n").unwrap();
+        std::os::unix::fs::symlink(&external_source, crate_root.join("src")).unwrap();
+
+        let cache_dir = tempdir().unwrap();
+        let engine = DocEngine::new(cache_dir.path()).await.unwrap();
+        let params = crate::doc_engine::types::ImportResolutionParams {
+            language: "rust".to_string(),
+            package: "escape".to_string(),
+            version: Some("1.0.0".to_string()),
+            import_line: Some("use escape::Marker;".to_string()),
+            code_block: None,
+            context_path: None,
+        };
+
+        let error = engine.resolve_imports(&params).await.unwrap_err();
+        assert!(error.to_string().contains("escapes the crate root"));
     }
 }

@@ -1,7 +1,7 @@
 //! Fetcher module for downloading and managing Rust crate data
 
 use anyhow::{Context, Result};
-use crates_io_api::{AsyncClient, CratesQuery};
+use crates_io_api::{AsyncClient, CratesQuery, Sort};
 use flate2::read::GzDecoder;
 use governor::{Quota, RateLimiter};
 use reqwest::Client;
@@ -76,6 +76,7 @@ impl Fetcher {
 
         let crates_query = CratesQuery::builder()
             .search(query)
+            .sort(Sort::Relevance)
             .page_size(u64::from(limit.min(100)));
 
         let response = self
@@ -406,7 +407,11 @@ mod tests {
 
         assert!(!results.is_empty());
         assert!(results.len() <= 5);
-        assert!(results.iter().any(|r| r.name == "serde"));
+        assert!(
+            results.iter().any(|result| result.name.contains("serde")),
+            "crates.io ranking is dynamic, but a serde query should return a related crate; got {:?}",
+            results.iter().map(|result| &result.name).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

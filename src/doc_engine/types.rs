@@ -2,6 +2,11 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+pub const MAX_IMPORT_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_IMPORT_LINES: usize = 256;
+pub const MAX_IMPORT_WORK_ITEMS: usize = 256;
+pub const MAX_IMPORT_RESULTS: usize = 512;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -495,14 +500,14 @@ pub struct ImportResolutionResult {
 /// - Provide either a single raw import line, or a block of code containing imports.
 /// - The engine will attempt to parse and resolve each.
 ///
-/// If both `import_line` and `code_block` are provided, `import_line` takes precedence.
+/// Exactly one of `import_line` and `code_block` must be provided.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ImportResolutionParams {
     /// Language selector ("rust", "python", "node")
     pub language: String,
     /// Package / crate name context
     pub package: String,
-    /// Optional explicit version (Rust); ignored for Python/Node
+    /// Optional explicit version (Rust only)
     pub version: Option<String>,
     /// A single import line to resolve
     pub import_line: Option<String>,

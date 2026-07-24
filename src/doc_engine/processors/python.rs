@@ -129,7 +129,8 @@ impl LanguageProcessor for PythonProcessor {
         // Pure Rust tree-sitter based extraction
         let package_root =
             finder::find_python_package_path_with_context(package_name, Some(context_path))?;
-        let file_path = package_root.join(relative_path);
+        let file_path = finder::resolve_package_file(&package_root, relative_path)?;
+        finder::ensure_source_file_size(&file_path)?;
         let source_code = tokio::fs::read_to_string(&file_path).await?;
         let implementation = extract_item_by_name(&source_code, item_name)?;
         let documentation = extract_docstring(&source_code, item_name);
@@ -158,7 +159,8 @@ impl PythonProcessor {
 
         let package_root =
             finder::find_python_package_path_with_context(package_name, Some(context_path))?;
-        let file_path = package_root.join(relative_path);
+        let file_path = finder::resolve_package_file(&package_root, relative_path)?;
+        finder::ensure_source_file_size(&file_path)?;
         let source_code = tokio::fs::read_to_string(&file_path).await?;
 
         python_analyzer::extract_class_methods(&source_code, class_name, include_private)
@@ -177,7 +179,8 @@ impl PythonProcessor {
 
         let package_root =
             finder::find_python_package_path_with_context(package_name, Some(context_path))?;
-        let file_path = package_root.join(relative_path);
+        let file_path = finder::resolve_package_file(&package_root, relative_path)?;
+        finder::ensure_source_file_size(&file_path)?;
         let source_code = tokio::fs::read_to_string(&file_path).await?;
 
         python_analyzer::extract_specific_method(&source_code, class_name, method_name)

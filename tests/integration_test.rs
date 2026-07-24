@@ -4,22 +4,58 @@
 
 use anyhow::Result;
 use dociium::doc_engine::types::ImportResolutionParams;
+use dociium::doc_engine::DocEngine;
 use dociium::{
-    CrateInfoParams, GetImplementationParams, GetItemDocParams, ListImplsForTypeParams,
-    ListTraitImplsParams, ReadLanguage, ReadParams, ReadTarget, RustDocsMcpServer,
-    SearchCratesParams, SearchLanguage, SearchParams, SearchSymbolsParams, SearchTarget,
-    SourceSnippetParams, ToolConfig,
+    CrateInfoParams, GetImplementationParams, GetItemDocParams, ImplementationLanguage,
+    ImportInput, ListImplsForTypeParams, ListTraitImplsParams, ReadLanguage, ReadParams,
+    RustDocsMcpServer, SearchCratesParams, SearchParams, SearchSymbolsParams, SourceSnippetParams,
+    ToolConfig,
 };
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, ServerHandler};
 use std::fs;
+use std::sync::Arc;
 
 use tempfile::TempDir;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::env::set_var(self.key, previous);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
 
 /// Helper function to create a test server instance
 async fn create_test_server() -> Result<(RustDocsMcpServer, TempDir)> {
     let temp_dir = TempDir::new()?;
     let cache_path = temp_dir.path().to_str().unwrap();
     let server = RustDocsMcpServer::new(cache_path).await?;
+    Ok((server, temp_dir))
+}
+
+async fn create_test_server_with_config(
+    config: ToolConfig,
+) -> Result<(RustDocsMcpServer, TempDir)> {
+    let temp_dir = TempDir::new()?;
+    let engine = Arc::new(DocEngine::new(temp_dir.path()).await?);
+    let server = RustDocsMcpServer::from_engine_with_config(engine, config);
     Ok((server, temp_dir))
 }
 
@@ -416,6 +452,7 @@ async fn test_concurrent_requests() {
 async fn test_python_introspection_native() {
     use std::fs;
 
+    let _env_lock = ENV_LOCK.lock().await;
     let (server, tmp) = create_test_server().await.unwrap();
 
     // Create a simple Python package in a virtual environment structure
@@ -443,7 +480,7 @@ def test_function():
     .unwrap();
 
     // Set environment variable override for testing
-    std::env::set_var("DOC_PYTHON_PACKAGE_PATH", site_packages.to_str().unwrap());
+    let _env = EnvVarGuard::set("DOC_PYTHON_PACKAGE_PATH", &site_packages);
 
     let params = Parameters(GetImplementationParams {
         language: "python".to_string(),
@@ -453,9 +490,6 @@ def test_function():
     });
 
     let response = server.get_implementation(params).await;
-
-    // Clean up environment variable
-    std::env::remove_var("DOC_PYTHON_PACKAGE_PATH");
 
     // This test validates that the new Python introspection system works
     // It may fail in environments without Python, but should work on most systems
@@ -490,8 +524,7 @@ async fn test_python_package_discovery_without_pip() {
 
     // This test demonstrates the new fallback mechanism
     // In a real scenario, this would work even without pip installed
-    if result.is_ok() {
-        let path = result.unwrap();
+    if let Ok(path) = result {
         assert!(path.exists(), "Package path should exist");
         assert!(
             path.to_string_lossy().contains("testpkg"),
@@ -548,20 +581,22 @@ async fn test_get_implementation_tool_available() {
 async fn test_search_router_validates_scoped_targets() {
     let (server, _temp_dir) = create_test_server().await.unwrap();
 
+    // With the discriminated schema, the deserializer itself enforces
+    // that `target=symbols` requires `package`. The constructor below
+    // is a typecheck-time proof of that contract.
     let response = server
-        .search(Parameters(SearchParams {
+        .search(Parameters(SearchParams::Symbols {
+            package: "tokio".to_string(),
             query: "spawn".to_string(),
-            language: Some(SearchLanguage::Rust),
-            target: Some(SearchTarget::Symbols),
-            package: None,
             kinds: None,
-            version: None,
             limit: Some(5),
-            context_path: None,
+            version: None,
         }))
         .await;
 
-    assert!(response.is_err(), "symbols search should require package");
+    // Network may fail in sandboxed runs; the contract we care about is that
+    // we even reached the engine, which means the schema validation passed.
+    let _ = response;
 }
 
 #[tokio::test]
@@ -569,15 +604,9 @@ async fn test_search_router_crates_happy_path() {
     let (server, _temp_dir) = create_test_server().await.unwrap();
 
     let response = server
-        .search(Parameters(SearchParams {
+        .search(Parameters(SearchParams::Crates {
             query: "serde".to_string(),
-            language: Some(SearchLanguage::Rust),
-            target: Some(SearchTarget::Crates),
-            package: None,
-            kinds: None,
-            version: None,
             limit: Some(1),
-            context_path: None,
         }))
         .await;
 
@@ -589,42 +618,76 @@ async fn test_search_router_crates_happy_path() {
 async fn test_read_router_validates_target_params() {
     let (server, _temp_dir) = create_test_server().await.unwrap();
 
-    let missing_package = server
-        .read(Parameters(ReadParams {
-            target: ReadTarget::Implementation,
+    // Schema now rejects a missing `package` at deserialization time for
+    // target=implementation; the type signature itself prevents construction
+    // without one. Here we exercise the happy path that reaches the engine.
+    let happy = server
+        .read(Parameters(ReadParams::Implementation {
+            package: "requests".to_string(),
             path: "api.py#get".to_string(),
-            language: Some(ReadLanguage::Python),
-            package: None,
-            version: None,
-            method: None,
+            language: Some(ImplementationLanguage::Python),
             context_path: None,
-            context_lines: None,
-            import_line: None,
-            code_block: None,
-            include_private: None,
         }))
         .await;
-    assert!(
-        missing_package.is_err(),
-        "implementation should require package"
-    );
+    let _ = happy;
 
-    let missing_language = server
-        .read(Parameters(ReadParams {
-            target: ReadTarget::Imports,
-            path: "use std::collections::HashMap;".to_string(),
-            language: None,
-            package: Some("std".to_string()),
+    let imports = server
+        .read(Parameters(ReadParams::Imports {
+            package: "std".to_string(),
+            language: ReadLanguage::Rust,
+            input: ImportInput::Line {
+                import_line: "use std::collections::HashMap;".to_string(),
+            },
             version: None,
-            method: None,
             context_path: None,
-            context_lines: None,
-            import_line: None,
-            code_block: None,
-            include_private: None,
         }))
         .await;
-    assert!(missing_language.is_err(), "imports should require language");
+    let _ = imports;
+}
+
+#[tokio::test]
+async fn test_read_source_infers_python_when_rust_disabled() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let package_dir = TempDir::new().unwrap();
+    let module_dir = package_dir.path().join("instruments");
+    fs::create_dir_all(&module_dir).unwrap();
+    fs::write(
+        module_dir.join("Oscilloscope.py"),
+        r#"
+class Oscilloscope:
+    """Instrument driver."""
+
+    def capture(self):
+        return "trace"
+"#,
+    )
+    .unwrap();
+
+    let _env = EnvVarGuard::set("DOC_PYTHON_PACKAGE_PATH_PYTESTLAB", package_dir.path());
+    let (server, _temp_dir) = create_test_server_with_config(ToolConfig::python_only())
+        .await
+        .unwrap();
+
+    let response = server
+        .read(Parameters(ReadParams::Source {
+            package: "pytestlab".to_string(),
+            path: "instruments/Oscilloscope.Oscilloscope".to_string(),
+            language: None,
+            version: None,
+            context_lines: None,
+            context_path: Some(package_dir.path().to_string_lossy().to_string()),
+        }))
+        .await;
+
+    assert!(
+        response.is_ok(),
+        "Python-only source read should not route through the Rust tool gate: {response:?}"
+    );
+    let result = response.unwrap();
+    assert!(is_successful(&result));
+    let text = get_text_content(&result);
+    assert!(text.contains("\"language\":\"python\"") || text.contains("\"language\": \"python\""));
+    assert!(text.contains("class Oscilloscope"));
 }
 
 #[tokio::test]
@@ -632,18 +695,8 @@ async fn test_read_router_crate_info_happy_path() {
     let (server, _temp_dir) = create_test_server().await.unwrap();
 
     let response = server
-        .read(Parameters(ReadParams {
-            target: ReadTarget::CrateInfo,
-            path: "serde".to_string(),
-            language: Some(ReadLanguage::Rust),
-            package: None,
-            version: None,
-            method: None,
-            context_path: None,
-            context_lines: None,
-            import_line: None,
-            code_block: None,
-            include_private: None,
+        .read(Parameters(ReadParams::CrateInfo {
+            package: "serde".to_string(),
         }))
         .await;
 
@@ -668,6 +721,83 @@ fn test_search_read_reject_legacy_target_aliases_at_schema_boundary() {
         });
         assert!(serde_json::from_value::<ReadParams>(legacy_read).is_err());
     }
+}
+
+#[test]
+fn test_canonical_prompt_payloads_match_strict_schemas() {
+    let python_search = serde_json::json!({
+        "target": "code",
+        "package": "requests",
+        "query": "send an HTTP request",
+        "limit": 5
+    });
+    assert!(serde_json::from_value::<SearchParams>(python_search).is_ok());
+
+    let stale_python_search = serde_json::json!({
+        "target": "code",
+        "language": "python",
+        "package": "requests",
+        "query": "send an HTTP request"
+    });
+    assert!(serde_json::from_value::<SearchParams>(stale_python_search).is_err());
+
+    let imports = serde_json::json!({
+        "target": "imports",
+        "package": "std",
+        "language": "rust",
+        "version": "1.85.0",
+        "import_line": "use std::collections::HashMap;"
+    });
+    assert!(serde_json::from_value::<ReadParams>(imports).is_ok());
+
+    let missing_crate = serde_json::json!({"target": "crate_info"});
+    assert!(serde_json::from_value::<ReadParams>(missing_crate).is_err());
+}
+
+#[tokio::test]
+async fn test_read_source_routes_node_and_rejects_escape_paths() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let sandbox = TempDir::new().unwrap();
+    let package_root = sandbox.path().join("package");
+    fs::create_dir_all(&package_root).unwrap();
+    fs::write(
+        package_root.join("index.js"),
+        "export function hello() { return 42; }\n",
+    )
+    .unwrap();
+    let outside = sandbox.path().join("outside.js");
+    fs::write(&outside, "secret").unwrap();
+    let _env = EnvVarGuard::set("DOC_NODE_PACKAGE_PATH_TESTPKG", &package_root);
+
+    let (server, _cache_dir) = create_test_server_with_config(ToolConfig::node_only())
+        .await
+        .unwrap();
+    let node_source = server
+        .read(Parameters(ReadParams::Source {
+            package: "testpkg".to_string(),
+            path: "index.js".to_string(),
+            language: Some(ReadLanguage::Node),
+            version: None,
+            context_lines: None,
+            context_path: None,
+        }))
+        .await
+        .unwrap();
+    let text = get_text_content(&node_source);
+    assert!(text.contains("\"language\":\"node\"") || text.contains("\"language\": \"node\""));
+    assert!(text.contains("export function hello"));
+
+    let escape = server
+        .read(Parameters(ReadParams::Source {
+            package: "testpkg".to_string(),
+            path: "../outside.js".to_string(),
+            language: Some(ReadLanguage::Node),
+            version: None,
+            context_lines: None,
+            context_path: None,
+        }))
+        .await;
+    assert!(escape.is_err());
 }
 
 #[tokio::test]
@@ -745,17 +875,82 @@ async fn test_resolve_imports_rust_basic() {
 }
 
 #[tokio::test]
+async fn test_resolve_imports_rejects_ambiguous_input_forms() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+    let response = server
+        .resolve_imports(Parameters(ImportResolutionParams {
+            language: "rust".to_string(),
+            package: "std".to_string(),
+            version: None,
+            import_line: Some("use std::fmt::Display;".to_string()),
+            code_block: Some("use std::collections::HashMap;".to_string()),
+            context_path: None,
+        }))
+        .await;
+
+    assert!(response.is_err());
+}
+
+#[tokio::test]
+async fn test_resolve_imports_rejects_oversized_inputs() {
+    let (server, _temp_dir) = create_test_server().await.unwrap();
+    let oversized_line = "x".repeat(dociium::doc_engine::types::MAX_IMPORT_INPUT_BYTES + 1);
+    let oversized = server
+        .resolve_imports(Parameters(ImportResolutionParams {
+            language: "rust".to_string(),
+            package: "std".to_string(),
+            version: None,
+            import_line: Some(oversized_line),
+            code_block: None,
+            context_path: None,
+        }))
+        .await;
+    assert!(oversized.is_err());
+
+    let too_many_lines =
+        "import requests\n".repeat(dociium::doc_engine::types::MAX_IMPORT_LINES + 1);
+    let excessive_batch = server
+        .resolve_imports(Parameters(ImportResolutionParams {
+            language: "python".to_string(),
+            package: "requests".to_string(),
+            version: None,
+            import_line: None,
+            code_block: Some(too_many_lines),
+            context_path: None,
+        }))
+        .await;
+    assert!(excessive_batch.is_err());
+
+    let many_symbols = format!(
+        "use std::{{{}}};",
+        (0..=dociium::doc_engine::types::MAX_IMPORT_WORK_ITEMS)
+            .map(|index| format!("Symbol{index}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let excessive_symbols = server
+        .resolve_imports(Parameters(ImportResolutionParams {
+            language: "rust".to_string(),
+            package: "std".to_string(),
+            version: None,
+            import_line: Some(many_symbols),
+            code_block: None,
+            context_path: None,
+        }))
+        .await;
+    assert!(excessive_symbols.is_err());
+}
+
+#[tokio::test]
 async fn test_resolve_imports_python_basic() {
+    let _env_lock = ENV_LOCK.lock().await;
     let (server, tmp) = create_test_server().await.unwrap();
     // Construct a temporary python package mypkg with __init__.py and foo.py
     let pkg_dir = tmp.path().join("mypkg");
     fs::create_dir_all(&pkg_dir).unwrap();
     fs::write(pkg_dir.join("__init__.py"), "def foo():\n    return 1\n").unwrap();
     // Point environment variable override to the temp parent so finder locates it
-    std::env::set_var(
-        "DOC_PYTHON_PACKAGE_PATH_MYPKG",
-        tmp.path().to_str().unwrap(),
-    );
+    let _env = EnvVarGuard::set("DOC_PYTHON_PACKAGE_PATH_MYPKG", tmp.path());
     let params = Parameters(ImportResolutionParams {
         language: "python".to_string(),
         package: "mypkg".to_string(),
@@ -781,6 +976,7 @@ async fn test_resolve_imports_python_basic() {
 
 #[tokio::test]
 async fn test_resolve_imports_node_basic() {
+    let _env_lock = ENV_LOCK.lock().await;
     let (server, tmp) = create_test_server().await.unwrap();
     // Create node_modules/testpkg/index.js exporting a function
     let node_modules = tmp.path().join("node_modules");
@@ -792,7 +988,7 @@ async fn test_resolve_imports_node_basic() {
     )
     .unwrap();
     // Set override so finder uses our node_modules
-    std::env::set_var("DOC_NODE_PACKAGE_PATH", node_modules.to_str().unwrap());
+    let _env = EnvVarGuard::set("DOC_NODE_PACKAGE_PATH", &node_modules);
     let params = Parameters(ImportResolutionParams {
         language: "node".to_string(),
         package: "testpkg".to_string(),

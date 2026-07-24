@@ -15,6 +15,7 @@ use crate::doc_engine::{
 /// the requested item path.
 pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) -> Result<ItemDoc> {
     let crate_root = finder::find_rust_crate_path(crate_name, version)?;
+    let canonical_root = std::fs::canonicalize(&crate_root)?;
     let segments: Vec<&str> = item_path.split("::").collect();
     let item_name = segments.last().ok_or_else(|| anyhow!("Empty item path"))?;
 
@@ -23,11 +24,27 @@ pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) ->
         r"(?m)^(?P<docs>(?:\s*///.*\n)*)\s*(?P<sig>pub\s+(?P<kind>struct|enum|trait|fn|type)\s+{}[^\n]*)",
         regex::escape(item_name)
     ))?;
+    let mut scanned_files = 0_usize;
+    let mut scanned_bytes = 0_u64;
 
-    for entry in WalkDir::new(&crate_root).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(&canonical_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if entry.path().extension().and_then(|s| s.to_str()) == Some("rs") {
-            let content = fs::read_to_string(entry.path())
-                .with_context(|| format!("Failed to read {}", entry.path().display()))?;
+            let file = std::fs::canonicalize(entry.path())?;
+            if !file.starts_with(&canonical_root) {
+                continue;
+            }
+            finder::ensure_source_file_size(&file)?;
+            scanned_files += 1;
+            scanned_bytes = scanned_bytes.saturating_add(std::fs::metadata(&file)?.len());
+            if scanned_files > 10_000 || scanned_bytes > 64 * 1024 * 1024 {
+                return Err(anyhow!("Rust crate exceeds documentation scan limits"));
+            }
+            let content = fs::read_to_string(&file)
+                .with_context(|| format!("Failed to read {}", file.display()))?;
             if let Some(caps) = re.captures(&content) {
                 let docs = caps
                     .name("docs")
@@ -142,6 +159,9 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn fetches_struct_docs() {
+        let _env_lock = finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, _guard) = setup_crate();
         let doc = fetch_local_item_doc("mycrate", "0.1.0", "mycrate::MyStruct").unwrap();
         assert_eq!(doc.kind, "struct");
@@ -153,6 +173,9 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn fetches_function_docs() {
+        let _env_lock = finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, _guard) = setup_crate();
         let doc = fetch_local_item_doc("mycrate", "0.1.0", "mycrate::my_fn").unwrap();
         assert_eq!(doc.kind, "fn");
@@ -164,6 +187,9 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn missing_item_errors() {
+        let _env_lock = finder::CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, _guard) = setup_crate();
         let err = fetch_local_item_doc("mycrate", "0.1.0", "mycrate::Missing").unwrap_err();
         assert!(

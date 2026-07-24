@@ -63,17 +63,18 @@ pub struct RustProcessor;
 /// - Else try "{path}.rs"
 /// - Else try "{path}/mod.rs"
 fn resolve_rust_source_file(crate_root: &Path, relative_path: &str) -> Option<PathBuf> {
-    let direct = crate_root.join(relative_path);
-    if direct.is_file() {
+    if let Ok(direct) = finder::resolve_package_file(crate_root, relative_path) {
         return Some(direct);
     }
     if !relative_path.ends_with(".rs") {
-        let with_rs = crate_root.join(format!("{relative_path}.rs"));
-        if with_rs.is_file() {
+        if let Ok(with_rs) =
+            finder::resolve_package_file(crate_root, &format!("{relative_path}.rs"))
+        {
             return Some(with_rs);
         }
-        let mod_rs = crate_root.join(relative_path).join("mod.rs");
-        if mod_rs.is_file() {
+        if let Ok(mod_rs) =
+            finder::resolve_package_file(crate_root, &format!("{relative_path}/mod.rs"))
+        {
             return Some(mod_rs);
         }
     }
@@ -287,6 +288,7 @@ impl LanguageProcessor for RustProcessor {
             )
         })?;
 
+        finder::ensure_source_file_size(&file_path)?;
         let source = fs::read_to_string(&file_path).with_context(|| {
             format!("Failed reading Rust source file '{}'", file_path.display())
         })?;

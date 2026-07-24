@@ -39,7 +39,7 @@ struct PythonSemanticEntry {
     qualified_lower: String,
     module_path: String,
     kind: String,
-    file_path: PathBuf,
+    result_file: String,
     line: u32,
     doc_preview: Option<String>,
     signature: Option<String>,
@@ -80,10 +80,21 @@ impl PythonSemanticIndex {
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .context("Unable to load tree-sitter grammar for Python")?;
 
-        let mut entries = Vec::new();
+        const MAX_INDEX_FILES: usize = 10_000;
+        const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
-        for entry in WalkDir::new(package_root)
-            .follow_links(true)
+        let canonical_root = fs::canonicalize(package_root).with_context(|| {
+            format!(
+                "Failed to resolve Python package root {}",
+                package_root.display()
+            )
+        })?;
+        let mut entries = Vec::new();
+        let mut indexed_files = 0usize;
+        let mut indexed_bytes = 0u64;
+
+        for entry in WalkDir::new(&canonical_root)
+            .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
         {
@@ -93,8 +104,34 @@ impl PythonSemanticIndex {
             if entry.path().extension().and_then(|s| s.to_str()) != Some("py") {
                 continue;
             }
+            let canonical_file = fs::canonicalize(entry.path()).with_context(|| {
+                format!(
+                    "Failed to resolve Python source file {}",
+                    entry.path().display()
+                )
+            })?;
+            if !canonical_file.starts_with(&canonical_root) {
+                return Err(anyhow!(
+                    "Python source file escapes package root: {}",
+                    entry.path().display()
+                ));
+            }
+            let metadata = fs::metadata(&canonical_file)?;
+            if metadata.len() > crate::doc_engine::finder::MAX_PACKAGE_SOURCE_BYTES {
+                return Err(anyhow!(
+                    "Python source file exceeds the per-file size limit: {}",
+                    entry.path().display()
+                ));
+            }
+            indexed_files += 1;
+            indexed_bytes = indexed_bytes.saturating_add(metadata.len());
+            if indexed_files > MAX_INDEX_FILES || indexed_bytes > MAX_INDEX_BYTES {
+                return Err(anyhow!(
+                    "Python package exceeds semantic indexing resource limits"
+                ));
+            }
 
-            let source = fs::read_to_string(entry.path()).with_context(|| {
+            let source = fs::read_to_string(&canonical_file).with_context(|| {
                 format!(
                     "Failed to read Python source file {}",
                     entry.path().display()
@@ -111,8 +148,8 @@ impl PythonSemanticIndex {
                 &source,
                 &lines,
                 package_name,
-                package_root,
-                entry.path(),
+                &canonical_root,
+                &canonical_file,
             )?);
         }
 
@@ -213,7 +250,7 @@ impl PythonSemanticIndex {
                 item_name: entry.name.clone(),
                 qualified_path: entry.qualified_path.clone(),
                 kind: entry.kind.clone(),
-                file: entry.file_path.to_string_lossy().into_owned(),
+                file: entry.result_file.clone(),
                 line: entry.line,
                 score,
                 doc_preview: entry.doc_preview.clone(),
@@ -239,19 +276,20 @@ fn extract_entries(
 ) -> Result<Vec<PythonSemanticEntry>> {
     let mut entries = Vec::new();
     let module_path = module_path(package_name, package_root, file_path)?;
+    let result_file = result_file_path(package_root, file_path)?;
 
     fn visit(
         node: Node,
         source: &str,
         lines: &[&str],
         module_path: &str,
-        file_path: &Path,
+        result_file: &str,
         entries: &mut Vec<PythonSemanticEntry>,
     ) -> Result<()> {
         match node.kind() {
             "function_definition" | "class_definition" => {
                 if let Some(entry) =
-                    build_entry(node, source, lines, module_path, file_path, node.kind())?
+                    build_entry(node, source, lines, module_path, result_file, node.kind())?
                 {
                     entries.push(entry);
                 }
@@ -259,7 +297,7 @@ fn extract_entries(
             _ => {
                 let mut walk = node.walk();
                 for child in node.children(&mut walk) {
-                    visit(child, source, lines, module_path, file_path, entries)?;
+                    visit(child, source, lines, module_path, result_file, entries)?;
                 }
             }
         }
@@ -271,7 +309,7 @@ fn extract_entries(
         source,
         lines,
         &module_path,
-        file_path,
+        &result_file,
         &mut entries,
     )?;
     Ok(entries)
@@ -282,7 +320,7 @@ fn build_entry(
     source: &str,
     lines: &[&str],
     module_path: &str,
-    file_path: &Path,
+    result_file: &str,
     kind: &str,
 ) -> Result<Option<PythonSemanticEntry>> {
     let name_node = node
@@ -331,7 +369,7 @@ fn build_entry(
         qualified_path,
         module_path: module_path.to_string(),
         kind: kind.trim_end_matches("_definition").to_string(),
-        file_path: file_path.to_path_buf(),
+        result_file: result_file.to_string(),
         line,
         doc_preview,
         signature,
@@ -383,11 +421,7 @@ fn clean_docstring(raw: &str) -> String {
     let mut result = Vec::with_capacity(lines.len());
     result.push(lines[0].trim().to_string());
     for line in lines.iter().skip(1) {
-        if line.len() >= indent {
-            result.push(line[indent..].trim_end().to_string());
-        } else {
-            result.push(line.trim_end().to_string());
-        }
+        result.push(trim_leading_chars(line, indent).trim_end().to_string());
     }
     result.join("\n").trim().to_string()
 }
@@ -418,12 +452,36 @@ fn snippet_for_node(node: &Node, lines: &[&str], start_row: usize) -> Option<Str
 }
 
 fn trim_preview(doc: &str, max_chars: usize) -> String {
-    if doc.len() <= max_chars {
+    if doc.chars().count() <= max_chars {
         return doc.to_string();
     }
-    let mut preview = doc[..max_chars].to_string();
+    let mut preview: String = doc.chars().take(max_chars).collect();
     preview.push('…');
     preview
+}
+
+fn trim_leading_chars(value: &str, count: usize) -> &str {
+    if count == 0 {
+        return value;
+    }
+    match value.char_indices().nth(count) {
+        Some((byte_index, _)) => &value[byte_index..],
+        None => "",
+    }
+}
+
+fn result_file_path(package_root: &Path, file: &Path) -> Result<String> {
+    let rel = file
+        .strip_prefix(package_root)
+        .with_context(|| format!("{} is not under {}", file.display(), package_root.display()))?;
+    Ok(rel
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 fn module_path(package_name: &str, package_root: &Path, file: &Path) -> Result<String> {
@@ -641,5 +699,65 @@ def deactivate_user(user_id: str) -> None:
             .expect("expected AccountManager class");
         assert_eq!(manager.kind, "class");
         assert!(manager.doc_preview.unwrap().contains("lifecycle"));
+    }
+
+    #[test]
+    fn cleans_docstrings_with_multibyte_indent_and_block_glyphs() {
+        let cleaned = clean_docstring(
+            "\"\"\"Summary\n\u{2003}\u{2003}▌ multibyte-indented detail\n\u{2003}\u{2003}second line\n\"\"\"",
+        );
+
+        assert_eq!(cleaned, "Summary\n▌ multibyte-indented detail\nsecond line");
+    }
+
+    #[test]
+    fn trims_unicode_previews_on_char_boundaries() {
+        let doc = "▌".repeat(MAX_DOC_PREVIEW_CHARS + 1);
+
+        let preview = trim_preview(&doc, MAX_DOC_PREVIEW_CHARS);
+
+        assert_eq!(preview.chars().count(), MAX_DOC_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn semantic_results_use_package_relative_files_without_temp_leaks() {
+        let tmp = tempdir().unwrap();
+        let pkg_root = tmp.path().join("unicode_pkg");
+        fs::create_dir_all(&pkg_root).unwrap();
+        let long_unicode = "▌".repeat(MAX_DOC_PREVIEW_CHARS + 1);
+
+        write_file(&pkg_root.join("__init__.py"), "");
+        write_file(
+            &pkg_root.join("blocks.py"),
+            &format!(
+                r#"
+def render_blocks():
+    """Render block glyph previews.
+    {long_unicode}
+    """
+    return "ok"
+"#
+            ),
+        );
+
+        let index = PythonSemanticIndex::build("unicode_pkg", &pkg_root).unwrap();
+        let result = index
+            .search("block glyph previews", 5)
+            .into_iter()
+            .find(|res| res.item_name == "render_blocks")
+            .expect("expected render_blocks result");
+
+        assert_eq!(result.file, "blocks.py");
+        assert!(!Path::new(&result.file).is_absolute());
+        assert!(!result
+            .file
+            .contains(&tmp.path().to_string_lossy().to_string()));
+        assert!(!result.file.contains("unicode_pkg"));
+
+        let preview = result.doc_preview.expect("expected doc preview");
+        assert_eq!(preview.chars().count(), MAX_DOC_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains(&tmp.path().to_string_lossy().to_string()));
     }
 }

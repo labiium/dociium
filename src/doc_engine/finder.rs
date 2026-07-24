@@ -5,6 +5,120 @@ use semver::Version;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const MAX_PACKAGE_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) static CARGO_HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn validate_python_package_name(package_name: &str) -> Result<()> {
+    validate_bounded_name(package_name, 214, |segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    })
+    .context("Invalid Python package name")
+}
+
+pub fn validate_node_package_name(package_name: &str) -> Result<()> {
+    let name = package_name.trim();
+    if name != package_name || name.is_empty() || name.len() > 214 || name.contains('\\') {
+        return Err(anyhow!("Invalid Node package name"));
+    }
+    let segments: Vec<&str> = if let Some(scoped) = name.strip_prefix('@') {
+        let parts: Vec<&str> = scoped.split('/').collect();
+        if parts.len() != 2 {
+            return Err(anyhow!("Scoped Node package names must be '@scope/name'"));
+        }
+        parts
+    } else {
+        if name.contains('/') {
+            return Err(anyhow!("Unscoped Node package names must not contain '/'"));
+        }
+        vec![name]
+    };
+    if segments.iter().any(|segment| {
+        segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || !segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~'))
+    }) {
+        return Err(anyhow!("Invalid Node package name"));
+    }
+    Ok(())
+}
+
+pub fn validate_rust_crate_name(crate_name: &str) -> Result<()> {
+    let name = crate_name.trim();
+    if name != crate_name
+        || name.is_empty()
+        || name.len() > 64
+        || name.starts_with(['-', '_'])
+        || name.ends_with(['-', '_'])
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(anyhow!("Invalid Rust crate name"));
+    }
+    Ok(())
+}
+
+pub fn validate_rust_version(version: &str) -> Result<Version> {
+    let value = version.trim();
+    if value.is_empty() || value.len() > 64 {
+        return Err(anyhow!("Invalid Rust crate version"));
+    }
+    Version::parse(value).context("Invalid Rust crate version")
+}
+
+fn validate_bounded_name(
+    name: &str,
+    max_len: usize,
+    segment_is_valid: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let value = name.trim();
+    if value != name
+        || value.is_empty()
+        || value.len() > max_len
+        || value.contains(['/', '\\'])
+        || Path::new(value).is_absolute()
+        || !value.split('.').all(segment_is_valid)
+    {
+        return Err(anyhow!("Invalid package name"));
+    }
+    Ok(())
+}
+
+fn canonical_package_under(base: &Path, relative: &Path) -> Result<PathBuf> {
+    let canonical_base = std::fs::canonicalize(base)
+        .with_context(|| format!("Failed to resolve package base '{}'", base.display()))?;
+    let candidate = std::fs::canonicalize(canonical_base.join(relative))
+        .with_context(|| format!("Package '{}' was not found", relative.display()))?;
+    if !candidate.starts_with(&canonical_base) {
+        return Err(anyhow!("Package root escapes its configured base"));
+    }
+    if !candidate.is_dir() && !candidate.is_file() {
+        return Err(anyhow!("Package root is not a directory or module file"));
+    }
+    Ok(candidate)
+}
+
+fn canonical_package_override(path: &Path) -> Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("Failed to resolve package override '{}'", path.display()))?;
+    if !canonical.is_dir() && !canonical.is_file() {
+        return Err(anyhow!(
+            "Package override is not a directory or module file"
+        ));
+    }
+    Ok(canonical)
+}
+
 /// Finds the installation path of a Python package using `pip show` or `uv pip show`.
 /// This works for both `venv`, `conda`, and `uv` environments.
 ///
@@ -28,6 +142,8 @@ pub fn find_python_package_path_with_context(
     package_name: &str,
     context_path: Option<&Path>,
 ) -> Result<PathBuf> {
+    validate_python_package_name(package_name)?;
+
     // Environment variable override (exact path). Precedence over all other methods.
     // Names tried (first match wins):
     //  1. DOC_PYTHON_PACKAGE_PATH (global override)
@@ -35,7 +151,7 @@ pub fn find_python_package_path_with_context(
     if let Ok(global_override) = std::env::var("DOC_PYTHON_PACKAGE_PATH") {
         let p = Path::new(&global_override);
         if p.exists() {
-            return Ok(p.join(package_name));
+            return canonical_package_under(p, Path::new(package_name));
         }
     }
     let specific_key = format!(
@@ -45,7 +161,7 @@ pub fn find_python_package_path_with_context(
     if let Ok(pkg_override) = std::env::var(&specific_key) {
         let p = Path::new(&pkg_override);
         if p.exists() {
-            return Ok(p.to_path_buf());
+            return canonical_package_override(p);
         }
     }
 
@@ -203,10 +319,10 @@ fn find_package_in_site_packages(site_packages: &Path, package_name: &str) -> Re
         return Err(anyhow!("Site-packages directory does not exist"));
     }
 
-    let package_path = site_packages.join(package_name);
+    let package_path = canonical_package_under(site_packages, Path::new(package_name)).ok();
 
     // Check for package as directory
-    if package_path.is_dir() {
+    if let Some(package_path) = package_path.filter(|path| path.is_dir()) {
         // Verify it's a valid Python package
         // It should have __init__.py or at least one .py file
         let init_py = package_path.join("__init__.py");
@@ -227,9 +343,11 @@ fn find_package_in_site_packages(site_packages: &Path, package_name: &str) -> Re
     }
 
     // Check for package as single .py file (rare but possible)
-    let single_file = site_packages.join(format!("{}.py", package_name));
-    if single_file.exists() {
-        return Ok(single_file);
+    let single_file = format!("{package_name}.py");
+    if let Ok(single_file) = canonical_package_under(site_packages, Path::new(&single_file)) {
+        if single_file.is_file() {
+            return Ok(single_file);
+        }
     }
 
     Err(anyhow!("Package not found in site-packages"))
@@ -250,19 +368,7 @@ fn try_pip_show(package_name: &str, context_path: Option<&Path>) -> Result<PathB
         return Err(anyhow!("pip show command failed"));
     }
 
-    let output_str = String::from_utf8_lossy(&output.stdout);
-    for line in output_str.lines() {
-        if line.starts_with("Location: ") {
-            let path_str = line.strip_prefix("Location: ").unwrap().trim();
-            let package_path = Path::new(path_str).join(package_name);
-            if package_path.is_dir() {
-                return Ok(package_path);
-            }
-            return Ok(PathBuf::from(path_str));
-        }
-    }
-
-    Err(anyhow!("Could not find 'Location:' in pip show output"))
+    package_path_from_show_output(&String::from_utf8_lossy(&output.stdout), package_name)
 }
 
 /// Attempts to find a Python package using `uv pip show`.
@@ -280,19 +386,47 @@ fn try_uv_pip_show(package_name: &str, context_path: Option<&Path>) -> Result<Pa
         return Err(anyhow!("uv pip show command failed"));
     }
 
-    let output_str = String::from_utf8_lossy(&output.stdout);
-    for line in output_str.lines() {
-        if line.starts_with("Location: ") {
-            let path_str = line.strip_prefix("Location: ").unwrap().trim();
-            let package_path = Path::new(path_str).join(package_name);
-            if package_path.is_dir() {
-                return Ok(package_path);
-            }
-            return Ok(PathBuf::from(path_str));
+    package_path_from_show_output(&String::from_utf8_lossy(&output.stdout), package_name)
+}
+
+fn package_path_from_show_output(output: &str, package_name: &str) -> Result<PathBuf> {
+    for prefix in ["Editable project location: ", "Location: "] {
+        let Some(location) = output
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix).map(str::trim))
+        else {
+            continue;
+        };
+        if let Some(package_path) = package_path_under(Path::new(location), package_name) {
+            return Ok(package_path);
         }
     }
 
-    Err(anyhow!("Could not find 'Location:' in uv pip show output"))
+    Err(anyhow!(
+        "Package '{}' was not found under the locations reported by package metadata",
+        package_name
+    ))
+}
+
+fn package_path_under(location: &Path, package_name: &str) -> Option<PathBuf> {
+    let normalized = package_name.replace('-', "_");
+    let candidates = [
+        PathBuf::from(package_name),
+        PathBuf::from(&normalized),
+        Path::new("src").join(package_name),
+        Path::new("src").join(&normalized),
+    ];
+    candidates.into_iter().find_map(|relative| {
+        let candidate = canonical_package_under(location, &relative).ok()?;
+        (candidate.is_dir()
+            && (candidate.join("__init__.py").is_file()
+                || std::fs::read_dir(&candidate).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "py"))
+                })))
+        .then_some(candidate)
+    })
 }
 
 /// Attempts to find a Python package by scanning common site-packages directories.
@@ -334,8 +468,9 @@ fn try_site_packages_scan(package_name: &str, context_path: Option<&Path>) -> Re
                 if path.is_dir() {
                     let site_packages = path.join("site-packages");
                     if site_packages.exists() {
-                        let package_path = site_packages.join(package_name);
-                        if package_path.is_dir() {
+                        if let Ok(package_path) =
+                            find_package_in_site_packages(&site_packages, package_name)
+                        {
                             return Ok(package_path);
                         }
                     }
@@ -349,23 +484,29 @@ fn try_site_packages_scan(package_name: &str, context_path: Option<&Path>) -> Re
 
 /// Finds the installation path of a Node.js package using `npm root`.
 pub fn find_node_package_path(package_name: &str, context_path: &Path) -> Result<PathBuf> {
+    validate_node_package_name(package_name)?;
+
     // Environment variable overrides (precedence order):
     //  1. DOC_NODE_PACKAGE_PATH (points to a node_modules directory)
     //  2. DOC_NODE_PACKAGE_PATH_<UPPER_SNAKE_PACKAGE_NAME> (points directly to the package root)
     if let Ok(global_node_modules) = std::env::var("DOC_NODE_PACKAGE_PATH") {
-        let p = Path::new(&global_node_modules).join(package_name);
+        let p = Path::new(&global_node_modules);
         if p.exists() {
-            return Ok(p);
+            return canonical_package_under(p, Path::new(package_name));
         }
     }
     let specific_key = format!(
         "DOC_NODE_PACKAGE_PATH_{}",
-        package_name.to_ascii_uppercase().replace(['-', '.'], "_")
+        package_name
+            .to_ascii_uppercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
     );
     if let Ok(pkg_override) = std::env::var(&specific_key) {
         let p = Path::new(&pkg_override);
         if p.exists() {
-            return Ok(p.to_path_buf());
+            return canonical_package_override(p);
         }
     }
 
@@ -382,21 +523,75 @@ pub fn find_node_package_path(package_name: &str, context_path: &Path) -> Result
         ));
     }
     let node_modules_path = String::from_utf8(output.stdout)?.trim().to_string();
-    let package_path = Path::new(&node_modules_path).join(package_name);
-    if !package_path.exists() {
+    canonical_package_under(Path::new(&node_modules_path), Path::new(package_name))
+}
+
+/// Resolve a caller-supplied path relative to a discovered package root.
+///
+/// Package paths are exposed through the MCP API, so reject absolute paths,
+/// parent traversal, and symlink escapes before any source file is opened.
+pub fn resolve_package_file(package_root: &Path, relative_path: &str) -> Result<PathBuf> {
+    if relative_path.trim().is_empty() || relative_path.len() > 1024 {
+        return Err(anyhow!("Package-relative file path is empty or too long"));
+    }
+
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
         return Err(anyhow!(
-            "Package '{}' not found at '{}'",
-            package_name,
-            package_path.display()
+            "Package-relative file path must not be absolute or contain '..'"
         ));
     }
-    Ok(package_path)
+
+    let canonical_root = std::fs::canonicalize(package_root).with_context(|| {
+        format!(
+            "Failed to resolve package root '{}'",
+            package_root.display()
+        )
+    })?;
+    let candidate = canonical_root.join(relative);
+    let canonical_file = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("Failed to resolve package file '{}'", candidate.display()))?;
+
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(anyhow!(
+            "Package-relative file path escapes the package root"
+        ));
+    }
+    if !canonical_file.is_file() {
+        return Err(anyhow!("Package path is not a regular file"));
+    }
+
+    Ok(canonical_file)
+}
+
+pub fn ensure_source_file_size(file_path: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(file_path)
+        .with_context(|| format!("Failed to inspect source file '{}'", file_path.display()))?;
+    if metadata.len() > MAX_PACKAGE_SOURCE_BYTES {
+        return Err(anyhow!(
+            "Source file exceeds the {} MiB limit",
+            MAX_PACKAGE_SOURCE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 /// Finds the source directory of a Rust crate installed by cargo.
 ///
 /// This searches the local cargo registry for crates and also handles
 /// standard library crates that are shipped with the Rust toolchain.
 pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> {
+    validate_rust_crate_name(crate_name)?;
+    let version = validate_rust_version(version)?.to_string();
+
     // First handle standard library crates which live in the Rust sysroot
     const STD_CRATES: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
     if STD_CRATES.contains(&crate_name) {
@@ -417,7 +612,9 @@ pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> 
             .join(crate_name)
             .join("src");
         if path.exists() {
-            return Ok(path);
+            return std::fs::canonicalize(&path).with_context(|| {
+                format!("Failed to resolve Rust sysroot crate '{}'", path.display())
+            });
         }
     }
 
@@ -432,7 +629,10 @@ pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> 
         if entry.file_type()?.is_dir() {
             let candidate = entry.path().join(format!("{crate_name}-{version}"));
             if candidate.exists() {
-                return Ok(candidate);
+                return canonical_package_under(
+                    &entry.path(),
+                    Path::new(&format!("{crate_name}-{version}")),
+                );
             }
         }
     }
@@ -451,6 +651,7 @@ pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> 
 /// - Ok(None) if the crate is not present locally
 /// - Err(_) if the cargo registry cannot be read
 pub fn find_latest_rust_crate_version(crate_name: &str) -> Result<Option<String>> {
+    validate_rust_crate_name(crate_name)?;
     // Determine cargo home directory
     let cargo_home = std::env::var("CARGO_HOME")
         .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.cargo")))
@@ -528,10 +729,82 @@ mod tests {
     }
 
     #[test]
+    fn package_metadata_prefers_editable_project_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let site_packages = temp.path().join("site-packages");
+        let editable = temp.path().join("checkout");
+        std::fs::create_dir_all(&site_packages).unwrap();
+        std::fs::create_dir_all(editable.join("demo_pkg")).unwrap();
+        std::fs::write(editable.join("demo_pkg/__init__.py"), "").unwrap();
+        let output = format!(
+            "Location: {}\nEditable project location: {}\n",
+            site_packages.display(),
+            editable.display()
+        );
+
+        assert_eq!(
+            package_path_from_show_output(&output, "demo-pkg").unwrap(),
+            editable.join("demo_pkg")
+        );
+    }
+
+    #[test]
+    fn package_metadata_does_not_return_unscoped_site_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = format!("Location: {}\n", temp.path().display());
+
+        assert!(package_path_from_show_output(&output, "missing_pkg").is_err());
+    }
+
+    #[test]
+    fn package_file_resolution_rejects_traversal_and_symlink_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("package");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("module.py"), "print('ok')\n").unwrap();
+        std::fs::write(temp.path().join("secret.txt"), "secret\n").unwrap();
+
+        assert!(resolve_package_file(&root, "module.py").is_ok());
+        assert!(resolve_package_file(&root, "../secret.txt").is_err());
+        assert!(resolve_package_file(&root, "/etc/passwd").is_err());
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("secret.txt"), root.join("link.txt")).unwrap();
+        #[cfg(unix)]
+        assert!(resolve_package_file(&root, "link.txt").is_err());
+    }
+
+    #[test]
+    fn package_and_version_validation_rejects_filesystem_syntax() {
+        assert!(validate_python_package_name("google.cloud").is_ok());
+        assert!(validate_python_package_name("demo-pkg").is_ok());
+        assert!(validate_python_package_name("../demo").is_err());
+        assert!(validate_python_package_name("demo/pkg").is_err());
+        assert!(validate_python_package_name(" requests ").is_err());
+
+        assert!(validate_node_package_name("express").is_ok());
+        assert!(validate_node_package_name("@scope/package").is_ok());
+        assert!(validate_node_package_name("../package").is_err());
+        assert!(validate_node_package_name("@scope/../package").is_err());
+        assert!(validate_node_package_name(" express ").is_err());
+
+        assert!(validate_rust_crate_name("serde-json").is_ok());
+        assert!(validate_rust_crate_name("../serde").is_err());
+        assert!(validate_rust_crate_name(" serde ").is_err());
+        assert!(validate_rust_version("1.2.3").is_ok());
+        assert!(validate_rust_version("1.2.3-alpha.1").is_ok());
+        assert!(validate_rust_version("../1.2.3").is_err());
+        assert!(validate_rust_version("latest").is_err());
+    }
+
+    #[test]
     #[cfg(feature = "integration-tests")]
     fn finds_crate_in_registry() {
         use std::fs;
         use tempfile::tempdir;
+        let _env_lock = CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempdir().unwrap();
         let _guard = CargoHomeGuard::set(temp.path());
         let crate_dir = temp
@@ -552,6 +825,9 @@ mod tests {
     fn errors_on_missing_crate() {
         use std::fs;
         use tempfile::tempdir;
+        let _env_lock = CARGO_HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempdir().unwrap();
         let _guard = CargoHomeGuard::set(temp.path());
         let registry = temp.path().join("registry").join("src").join("test-reg");

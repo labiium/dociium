@@ -160,7 +160,8 @@ impl LanguageProcessor for NodeProcessor {
         item_name: &str,
     ) -> Result<ImplementationContext> {
         let package_root = finder::find_node_package_path(package_name, context_path)?;
-        let file_path = package_root.join(relative_path);
+        let file_path = finder::resolve_package_file(&package_root, relative_path)?;
+        finder::ensure_source_file_size(&file_path)?;
         let source_code = fs::read_to_string(&file_path).await?;
 
         let lang_type = if relative_path.ends_with(".ts") || relative_path.ends_with(".tsx") {
@@ -171,18 +172,12 @@ impl LanguageProcessor for NodeProcessor {
 
         let implementation = extract_item_by_name(&source_code, item_name, lang_type)?;
         let documentation = extract_jsdoc_comment(&source_code, item_name, lang_type);
-        let language_name = match lang_type {
-            JsTsLanguage::TypeScript => "typescript",
-            JsTsLanguage::JavaScript => "javascript",
-        }
-        .to_string();
-
         Ok(ImplementationContext {
             file_path: file_path.to_string_lossy().into_owned(),
             item_name: item_name.to_string(),
             documentation,
             implementation,
-            language: language_name,
+            language: "node".to_string(),
         })
     }
 }

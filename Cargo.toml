@@ -1,6 +1,6 @@
 [package]
 name = "dociium"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "Multi-Language Documentation & Code MCP Server - Fast documentation access for Rust, Python, and Node.js"
 license = "MIT OR Apache-2.0"
