@@ -169,7 +169,8 @@ impl PythonProcessor {
         relative_path: &str,
         class_name: &str,
         include_private: bool,
-    ) -> Result<Vec<crate::doc_engine::python_analyzer::MethodInfo>> {
+        include_inherited: bool,
+    ) -> Result<crate::doc_engine::python_analyzer::ClassMethodListing> {
         use crate::doc_engine::python_analyzer;
 
         let package_root =
@@ -178,7 +179,24 @@ impl PythonProcessor {
         finder::ensure_source_file_size(&file_path)?;
         let source_code = tokio::fs::read_to_string(&file_path).await?;
 
-        python_analyzer::extract_class_methods(&source_code, class_name, include_private)
+        if include_inherited {
+            python_analyzer::extract_class_methods_with_inheritance(
+                &package_root,
+                &file_path,
+                class_name,
+                include_private,
+                true,
+            )
+        } else {
+            Ok(python_analyzer::ClassMethodListing {
+                methods: python_analyzer::extract_class_methods(
+                    &source_code,
+                    class_name,
+                    include_private,
+                )?,
+                unresolved_bases: Vec::new(),
+            })
+        }
     }
 
     /// Extract a specific method from a class.

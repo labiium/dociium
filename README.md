@@ -62,8 +62,14 @@ dociium search-crates "async http"
 # Python semantic search
 dociium semantic-search requests "make http post request with json"
 
-# Get Python class methods
+# Get every Python class method (no implicit ten-item cap)
 dociium list-class-methods flask "app.py#Flask"
+
+# Include package-local inherited methods and paginate explicitly
+dociium list-class-methods flask "app.py#Flask" --inherited --limit 20 --offset 0
+
+# Include method source text only when it is actually needed
+dociium list-class-methods flask "app.py#Flask" --source
 
 # Get implementation
 dociium get-implementation --language python requests "sessions.py#Session"
@@ -124,10 +130,23 @@ dociium semantic-search requests "create session with retry logic"
 ```
 
 **How it works:**
-- TF-IDF scoring over function names, docstrings, signatures, and module paths
-- Indexes public symbols (functions and classes) from installed packages
+- TF-IDF scoring over symbol names, docstrings, signatures, and module paths
+- Indexes functions, classes, and methods (including decorated methods) from installed packages
+- Resolves static aliases and package re-exports to their canonical definitions
+- Applies exact symbol-path/name boosts, public-API preference, deterministic ties, and canonical-target deduplication
 - First search builds index (0.5-3s), subsequent searches <10ms
-- Results include relevance scores, signatures, docstring previews, and source locations
+- Results are compact discovery records with relevance scores, signatures, docstring previews, source locations, and a ready-to-use `read` request; source text is fetched only through that focused reader
+
+Class-method reads return an envelope containing `total`, `showing`, `offset`,
+`truncated`, `next_offset`, and `methods`. Omitting `limit` returns all unique
+direct methods. `include_inherited` adds package-local base-class methods and
+marks each inherited entry with its `origin`; external or ambiguous bases are
+reported in `unresolved_bases` rather than guessed. Method source is compact by
+default and can be requested with `include_source`.
+
+HTTP implementation reads are line-paginated. They return at most 200 lines by
+default and include `truncated` plus `next_offset_lines`; callers can continue
+with `offset_lines` and can request up to 1000 lines with `max_lines`.
 
 **MCP JSON-RPC:**
 ```json

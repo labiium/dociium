@@ -160,6 +160,20 @@ pub struct SymbolSearchResult {
 
 /// Semantic search result for language-aware discovery (Python, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct SemanticReadHint {
+    /// Read target to invoke, such as `class_method` or `implementation`.
+    pub target: String,
+    /// Package copied from the search request for direct tool reuse.
+    pub package: String,
+    /// Package-relative item path accepted by the read target.
+    pub path: String,
+    /// Method name for `class_method` reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+/// Semantic search result for language-aware discovery (Python, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SemanticSearchResult {
     pub language: String,
     pub package: String,
@@ -170,8 +184,18 @@ pub struct SemanticSearchResult {
     pub file: String,
     pub line: u32,
     pub score: f32,
+    /// Canonical symbol path when this result is an alias or re-export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
+    /// Ready-to-copy arguments for the focused follow-up read.
+    pub read: SemanticReadHint,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Source is intentionally omitted from semantic-search responses; use
+    /// the implementation reader when the agent needs code.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_preview: Option<String>,
 }
 

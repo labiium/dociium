@@ -124,8 +124,17 @@ pub async fn handle_command(cmd: crate::Commands, engine: Arc<DocEngine>) -> Res
             package,
             path,
             private,
+            inherited,
+            source,
+            limit,
+            offset,
             context,
-        } => list_class_methods(&package, &path, private, &context, &engine).await,
+        } => {
+            list_class_methods(
+                &package, &path, private, inherited, source, limit, offset, &context, &engine,
+            )
+            .await
+        }
 
         GetClassMethod {
             package,
@@ -297,10 +306,13 @@ async fn list_class_methods(
     package: &str,
     path: &str,
     include_private: bool,
+    include_inherited: bool,
+    include_source: bool,
+    limit: Option<u32>,
+    offset: u32,
     context: &str,
     engine: &DocEngine,
 ) -> Result<()> {
-    use dociium::doc_engine::python_analyzer::MethodInfo;
     // Validate that item_path doesn't include package name prefix
     validate_item_path(path, package)?;
 
@@ -310,7 +322,10 @@ async fn list_class_methods(
         .context("Path must be in format 'path/to/file#ClassName'")?;
     let context_path = std::path::PathBuf::from(context);
 
-    let methods: Vec<MethodInfo> = engine
+    if limit.is_some_and(|value| value == 0 || value > 1000) {
+        bail!("limit must be between 1 and 1000");
+    }
+    let listing = engine
         .python_processor
         .list_class_methods(
             package,
@@ -318,11 +333,40 @@ async fn list_class_methods(
             relative_path,
             class_name,
             include_private,
+            include_inherited,
         )
         .await
         .context("Failed to list class methods")?;
 
-    println!("{}", serde_json::to_string_pretty(&methods)?);
+    let methods = listing
+        .methods
+        .into_iter()
+        .map(|method| {
+            if include_source {
+                method
+            } else {
+                method.without_source()
+            }
+        })
+        .collect::<Vec<_>>();
+    let total = methods.len();
+    let start = offset as usize;
+    let end = limit
+        .map(|value| start.saturating_add(value as usize))
+        .unwrap_or(total)
+        .min(total);
+    let result = serde_json::json!({
+        "total": total,
+        "offset": start,
+        "showing": end.saturating_sub(start),
+        "truncated": end < total,
+        "next_offset": (end < total).then_some(end),
+        "include_inherited": include_inherited,
+        "include_source": include_source,
+        "unresolved_bases": listing.unresolved_bases,
+        "methods": methods.into_iter().skip(start).take(end.saturating_sub(start)).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 

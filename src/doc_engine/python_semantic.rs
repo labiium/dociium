@@ -17,21 +17,9 @@ use anyhow::{anyhow, Context, Result};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
-use crate::shared_types::SemanticSearchResult;
+use crate::shared_types::{SemanticReadHint, SemanticSearchResult};
 
-const MAX_SNIPPET_LINES: usize = 6;
 const MAX_DOC_PREVIEW_CHARS: usize = 200;
-const MAX_INDEX_FILES: usize = 10_000;
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "TF-IDF weights are intentionally approximate f32 values"
-)]
-const fn approximate_count(value: usize) -> f32 {
-    value as f32
-}
 
 /// Semantic index for a Python package.
 #[derive(Debug)]
@@ -42,7 +30,7 @@ pub struct PythonSemanticIndex {
     idf: HashMap<String, f32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PythonSemanticEntry {
     name: String,
     name_lower: String,
@@ -54,23 +42,27 @@ struct PythonSemanticEntry {
     line: u32,
     doc_preview: Option<String>,
     signature: Option<String>,
-    source_preview: Option<String>,
+    alias_of: Option<String>,
+    canonical_path: String,
+    read_target: String,
+    read_path: String,
+    read_method: Option<String>,
     vector: SemanticVector,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SemanticVector {
     weights: HashMap<String, f32>,
     norm: f32,
 }
 
 impl SemanticVector {
-    const fn new(weights: HashMap<String, f32>) -> Self {
+    fn new(weights: HashMap<String, f32>) -> Self {
         Self { weights, norm: 1.0 }
     }
 
     fn apply_idf(&mut self, idf: &HashMap<String, f32>) {
-        for (token, weight) in &mut self.weights {
+        for (token, weight) in self.weights.iter_mut() {
             let idf_weight = idf.get(token).copied().unwrap_or(1.0);
             *weight *= idf_weight;
         }
@@ -85,14 +77,14 @@ impl SemanticVector {
 
 impl PythonSemanticIndex {
     /// Build a semantic index for the given package root.
-    ///
-    /// # Errors
-    /// Returns an error when the operation cannot be completed.
     pub fn build(package_name: &str, package_root: &Path) -> Result<Self> {
         let mut parser = Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .context("Unable to load tree-sitter grammar for Python")?;
+
+        const MAX_INDEX_FILES: usize = 10_000;
+        const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
         let canonical_root = fs::canonicalize(package_root).with_context(|| {
             format!(
@@ -101,13 +93,15 @@ impl PythonSemanticIndex {
             )
         })?;
         let mut entries = Vec::new();
+        let mut pending_aliases = Vec::new();
         let mut indexed_files = 0usize;
         let mut indexed_bytes = 0u64;
 
         for entry in WalkDir::new(&canonical_root)
             .follow_links(false)
+            .sort_by_file_name()
             .into_iter()
-            .filter_map(std::result::Result::ok)
+            .filter_map(|e| e.ok())
         {
             if !entry.file_type().is_file() {
                 continue;
@@ -134,7 +128,7 @@ impl PythonSemanticIndex {
                     entry.path().display()
                 ));
             }
-            indexed_files = indexed_files.saturating_add(1);
+            indexed_files += 1;
             indexed_bytes = indexed_bytes.saturating_add(metadata.len());
             if indexed_files > MAX_INDEX_FILES || indexed_bytes > MAX_INDEX_BYTES {
                 return Err(anyhow!(
@@ -154,6 +148,14 @@ impl PythonSemanticIndex {
                 .ok_or_else(|| anyhow!("Failed to parse {}", entry.path().display()))?;
 
             let lines: Vec<&str> = source.lines().collect();
+            let current_module = module_path(package_name, &canonical_root, &canonical_file)?;
+            let result_file = result_file_path(&canonical_root, &canonical_file)?;
+            pending_aliases.extend(extract_alias_specs(
+                &source,
+                package_name,
+                &current_module,
+                &result_file,
+            ));
             entries.extend(extract_entries(
                 &tree,
                 &source,
@@ -164,9 +166,12 @@ impl PythonSemanticIndex {
             )?);
         }
 
+        resolve_aliases(&mut entries, pending_aliases);
+
         if entries.is_empty() {
             return Err(anyhow!(
-                "No Python symbols discovered for package '{package_name}'"
+                "No Python symbols discovered for package '{}'",
+                package_name
             ));
         }
 
@@ -175,20 +180,19 @@ impl PythonSemanticIndex {
             let mut seen = HashSet::new();
             for token in entry.vector.weights.keys() {
                 if seen.insert(token.as_str()) {
-                    let frequency = document_frequency.entry(token.clone()).or_insert(0);
-                    *frequency = frequency.saturating_add(1);
+                    *document_frequency.entry(token.clone()).or_insert(0) += 1;
                 }
             }
         }
 
-        let doc_count = approximate_count(entries.len());
+        let doc_count = entries.len() as f32;
         let mut idf = HashMap::with_capacity(document_frequency.len());
         for (token, df) in document_frequency {
-            let weight = ((doc_count + 1.0) / (approximate_count(df) + 1.0)).ln() + 1.0;
+            let weight = ((doc_count + 1.0) / (df as f32 + 1.0)).ln() + 1.0;
             idf.insert(token, weight);
         }
 
-        for entry in &mut entries {
+        for entry in entries.iter_mut() {
             entry.vector.apply_idf(&idf);
         }
 
@@ -201,14 +205,13 @@ impl PythonSemanticIndex {
     }
 
     /// Execute a semantic search query, returning ranked results.
-    #[must_use]
     pub fn search(&self, query: &str, limit: usize) -> Vec<SemanticSearchResult> {
         if query.trim().is_empty() || limit == 0 {
             return Vec::new();
         }
 
         let mut query_vector = build_text_vector(query, 1.0, 1.0);
-        for (token, weight) in &mut query_vector {
+        for (token, weight) in query_vector.iter_mut() {
             let idf_weight = self.idf.get(token).copied().unwrap_or(1.0);
             *weight *= idf_weight;
         }
@@ -218,7 +221,12 @@ impl PythonSemanticIndex {
             .fold(0.0_f32, |acc, val| acc + val)
             .sqrt()
             .max(f32::EPSILON);
-        let query_text = query.to_lowercase();
+        let query_text = query.trim().to_lowercase();
+        let normalized_query = normalize_symbol_query(&query_text);
+        let query_symbol_tokens = split_identifier(query)
+            .into_iter()
+            .filter(|token| !is_stop_word(token))
+            .collect::<HashSet<_>>();
 
         let mut scored: Vec<(f32, &PythonSemanticEntry)> = Vec::new();
         for entry in &self.entries {
@@ -228,18 +236,11 @@ impl PythonSemanticIndex {
                     dot += q_weight * doc_weight;
                 }
             }
-            if dot == 0.0 {
+            let boost = lexical_boost(entry, &normalized_query, &query_symbol_tokens);
+            if dot == 0.0 && boost <= 0.0 {
                 continue;
             }
-            let mut score = dot / (entry.vector.norm * query_norm);
-
-            if entry.name_lower == query_text {
-                score += 0.35;
-            } else if entry.name_lower.contains(&query_text) {
-                score += 0.2;
-            } else if entry.qualified_lower.contains(&query_text) {
-                score += 0.1;
-            }
+            let score = dot / (entry.vector.norm * query_norm) + boost;
 
             scored.push((score, entry));
         }
@@ -254,6 +255,14 @@ impl PythonSemanticIndex {
 
         scored
             .into_iter()
+            .scan(HashSet::new(), |seen, (score, entry)| {
+                if seen.insert(entry.canonical_path.clone()) {
+                    Some(Some((score, entry)))
+                } else {
+                    Some(None)
+                }
+            })
+            .flatten()
             .take(limit)
             .map(|(score, entry)| SemanticSearchResult {
                 language: "python".to_string(),
@@ -265,18 +274,90 @@ impl PythonSemanticIndex {
                 file: entry.result_file.clone(),
                 line: entry.line,
                 score,
+                alias_of: entry.alias_of.clone(),
+                read: SemanticReadHint {
+                    target: entry.read_target.clone(),
+                    package: self.package_name.clone(),
+                    path: entry.read_path.clone(),
+                    method: entry.read_method.clone(),
+                },
                 doc_preview: entry.doc_preview.clone(),
                 signature: entry.signature.clone(),
-                source_preview: entry.source_preview.clone(),
+                // Discovery stays compact; use get-implementation for code.
+                source_preview: None,
             })
             .collect()
     }
 
     /// Return the on-disk root used for indexing.
-    #[must_use]
     pub fn package_root(&self) -> &Path {
         &self.package_root
     }
+}
+
+fn lexical_boost(
+    entry: &PythonSemanticEntry,
+    normalized_query: &str,
+    query_tokens: &HashSet<String>,
+) -> f32 {
+    let normalized_name = normalize_symbol_query(&entry.name_lower);
+    let normalized_qualified = normalize_symbol_query(&entry.qualified_lower);
+    let normalized_alias_target = entry.alias_of.as_deref().map(normalize_symbol_query);
+
+    let mut boost = if normalized_name == normalized_query {
+        0.75
+    } else if normalized_qualified == normalized_query {
+        0.7
+    } else if normalized_query.len() >= 4 && normalized_qualified.ends_with(normalized_query) {
+        0.58
+    } else if normalized_query.len() >= 4 && normalized_name.contains(normalized_query) {
+        0.3
+    } else if normalized_query.len() >= 4 && normalized_qualified.contains(normalized_query) {
+        0.18
+    } else if normalized_query.len() >= 4
+        && normalized_alias_target
+            .as_deref()
+            .is_some_and(|target| target.ends_with(normalized_query))
+    {
+        0.4
+    } else {
+        0.0
+    };
+
+    if !query_tokens.is_empty() {
+        let path_tokens = split_identifier(&entry.qualified_path)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let matches = query_tokens.intersection(&path_tokens).count();
+        boost += 0.2 * (matches as f32 / query_tokens.len() as f32);
+    }
+
+    if entry.kind == "class" && normalized_name == normalized_query {
+        boost += 0.1;
+    }
+    if entry.kind == "function" {
+        // Top-level functions are generally the public entry point when a
+        // query does not name a containing class.
+        boost += 0.03;
+    }
+    if entry
+        .qualified_path
+        .split('.')
+        .any(|segment| segment.starts_with('_') && !segment.starts_with("__"))
+    {
+        boost -= 0.1;
+    }
+    if entry.alias_of.as_deref().is_some_and(|target| {
+        target
+            .rsplit('.')
+            .next()
+            .is_some_and(|target_name| target_name == entry.name)
+    }) {
+        // A transparent same-name re-export is useful for qualified lookup,
+        // but should not displace the canonical definition for generic intent.
+        boost -= 0.2;
+    }
+    boost
 }
 
 fn extract_entries(
@@ -291,30 +372,92 @@ fn extract_entries(
     let module_path = module_path(package_name, package_root, file_path)?;
     let result_file = result_file_path(package_root, file_path)?;
 
-    #[expect(
-        clippy::items_after_statements,
-        reason = "the recursive visitor is intentionally scoped to index extraction"
-    )]
     fn visit(
         node: Node,
         source: &str,
         lines: &[&str],
         module_path: &str,
         result_file: &str,
+        enclosing_class: Option<&str>,
         entries: &mut Vec<PythonSemanticEntry>,
     ) -> Result<()> {
         match node.kind() {
-            "function_definition" | "class_definition" => {
-                if let Some(entry) =
-                    build_entry(node, source, lines, module_path, result_file, node.kind())?
+            "class_definition" => {
+                if let Some(entry) = build_entry(
+                    node,
+                    source,
+                    lines,
+                    enclosing_class.unwrap_or(module_path),
+                    result_file,
+                    "class",
+                )? {
+                    entries.push(entry);
+                }
+
+                let class_name = node
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+                    .unwrap_or_default();
+                let class_path = if let Some(parent) = enclosing_class {
+                    format!("{parent}.{class_name}")
+                } else {
+                    format!("{module_path}.{class_name}")
+                };
+                if let Some(body) = node.child_by_field_name("body") {
+                    for child in body.children(&mut body.walk()) {
+                        visit(
+                            child,
+                            source,
+                            lines,
+                            module_path,
+                            result_file,
+                            Some(&class_path),
+                            entries,
+                        )?;
+                    }
+                }
+            }
+            "function_definition" => {
+                if let Some(class_path) = enclosing_class {
+                    if let Some(entry) =
+                        build_entry(node, source, lines, class_path, result_file, "method")?
+                    {
+                        entries.push(entry);
+                    }
+                } else if let Some(entry) =
+                    build_entry(node, source, lines, module_path, result_file, "function")?
                 {
                     entries.push(entry);
+                }
+            }
+            "decorated_definition" => {
+                for child in node.children(&mut node.walk()) {
+                    if child.kind() == "function_definition" {
+                        visit(
+                            child,
+                            source,
+                            lines,
+                            module_path,
+                            result_file,
+                            enclosing_class,
+                            entries,
+                        )?;
+                        break;
+                    }
                 }
             }
             _ => {
                 let mut walk = node.walk();
                 for child in node.children(&mut walk) {
-                    visit(child, source, lines, module_path, result_file, entries)?;
+                    visit(
+                        child,
+                        source,
+                        lines,
+                        module_path,
+                        result_file,
+                        enclosing_class,
+                        entries,
+                    )?;
                 }
             }
         }
@@ -327,6 +470,7 @@ fn extract_entries(
         lines,
         &module_path,
         &result_file,
+        None,
         &mut entries,
     )?;
     Ok(entries)
@@ -336,7 +480,7 @@ fn build_entry(
     node: Node,
     source: &str,
     lines: &[&str],
-    module_path: &str,
+    containing_path: &str,
     result_file: &str,
     kind: &str,
 ) -> Result<Option<PythonSemanticEntry>> {
@@ -357,17 +501,15 @@ fn build_entry(
         .map(|d| trim_preview(d, MAX_DOC_PREVIEW_CHARS));
 
     let start_row = node.start_position().row;
-    let line = u32::try_from(start_row.saturating_add(1)).unwrap_or(u32::MAX);
+    let line = (start_row + 1) as u32;
     let signature = lines
         .get(start_row)
         .map(|l| l.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let source_preview = snippet_for_node(&node, lines, start_row);
-
     let mut vector = HashMap::new();
     accumulate_identifier_tokens(&mut vector, &name, 1.6);
-    accumulate_identifier_tokens(&mut vector, module_path, 0.75);
+    accumulate_identifier_tokens(&mut vector, containing_path, 0.75);
     if let Some(sig) = &signature {
         accumulate_text_tokens(&mut vector, sig, 0.6);
     }
@@ -375,24 +517,252 @@ fn build_entry(
         accumulate_text_tokens(&mut vector, doc, 1.25);
     }
     // Capture context of enclosing module path as phrase.
-    accumulate_text_tokens(&mut vector, &module_path.replace('.', " "), 0.4);
+    accumulate_text_tokens(&mut vector, &containing_path.replace('.', " "), 0.4);
 
-    let qualified_path = format!("{module_path}.{name}");
+    let qualified_path = format!("{}.{}", containing_path, name);
+    let canonical_path = qualified_path.clone();
+    let (read_target, read_path, read_method) = if kind == "method" {
+        let class_name = containing_path
+            .rsplit('.')
+            .next()
+            .unwrap_or(containing_path);
+        (
+            "class_method".to_string(),
+            format!("{result_file}#{class_name}"),
+            Some(name.clone()),
+        )
+    } else if kind == "class" {
+        (
+            "class_methods".to_string(),
+            format!("{result_file}#{name}"),
+            None,
+        )
+    } else {
+        (
+            "implementation".to_string(),
+            format!("{result_file}#{name}"),
+            None,
+        )
+    };
 
     Ok(Some(PythonSemanticEntry {
         name_lower: name.to_lowercase(),
         qualified_lower: qualified_path.to_lowercase(),
         name,
         qualified_path,
-        module_path: module_path.to_string(),
+        module_path: containing_path.to_string(),
         kind: kind.trim_end_matches("_definition").to_string(),
         result_file: result_file.to_string(),
         line,
         doc_preview,
         signature,
-        source_preview,
+        alias_of: None,
+        canonical_path,
+        read_target,
+        read_path,
+        read_method,
         vector: SemanticVector::new(vector),
     }))
+}
+
+#[derive(Debug)]
+struct AliasSpec {
+    module_path: String,
+    public_name: String,
+    target_path: String,
+}
+
+fn extract_alias_specs(
+    source: &str,
+    package_name: &str,
+    current_module: &str,
+    result_file: &str,
+) -> Vec<AliasSpec> {
+    let is_package_init = result_file.ends_with("__init__.py") || result_file == "__init__.py";
+    let current_package = if is_package_init {
+        current_module
+    } else {
+        current_module
+            .rsplit_once('.')
+            .map(|(parent, _)| parent)
+            .unwrap_or(current_module)
+    };
+    let mut aliases = Vec::new();
+
+    for line in source.lines() {
+        if line.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.split('#').next().unwrap_or(line).trim();
+        if let Some(rest) = trimmed.strip_prefix("from ") {
+            let Some((raw_module, raw_imports)) = rest.split_once(" import ") else {
+                continue;
+            };
+            let target_module =
+                resolve_import_module(package_name, current_package, raw_module.trim());
+            for raw_import in raw_imports
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(',')
+            {
+                let imported = raw_import.trim();
+                if imported.is_empty() || imported == "*" {
+                    continue;
+                }
+                let (target_name, public_name, explicitly_aliased) =
+                    if let Some((name, alias)) = imported.split_once(" as ") {
+                        (name.trim(), alias.trim(), true)
+                    } else {
+                        (imported, imported, false)
+                    };
+                if (!explicitly_aliased && !is_package_init)
+                    || target_name.starts_with('_')
+                    || public_name.starts_with('_')
+                {
+                    continue;
+                }
+                aliases.push(AliasSpec {
+                    module_path: current_module.to_string(),
+                    public_name: public_name.to_string(),
+                    target_path: format!("{target_module}.{target_name}"),
+                });
+            }
+            continue;
+        }
+
+        // Resolve simple top-level aliases such as `PublicName = InternalName`.
+        let Some((left, right)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let left = left.trim();
+        let right = right.trim();
+        if !is_python_identifier(left)
+            || left.starts_with('_')
+            || !right.split('.').all(is_python_identifier)
+        {
+            continue;
+        }
+        let target_path = if right.contains('.') {
+            right.to_string()
+        } else {
+            format!("{current_module}.{right}")
+        };
+        aliases.push(AliasSpec {
+            module_path: current_module.to_string(),
+            public_name: left.to_string(),
+            target_path,
+        });
+    }
+    aliases
+}
+
+fn resolve_import_module(package_name: &str, current_package: &str, raw_module: &str) -> String {
+    let relative_depth = raw_module.chars().take_while(|ch| *ch == '.').count();
+    if relative_depth == 0 {
+        return raw_module.to_string();
+    }
+
+    let mut base = current_package
+        .split('.')
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    for _ in 1..relative_depth {
+        if base.len() > 1 {
+            base.pop();
+        }
+    }
+    let suffix = raw_module.trim_start_matches('.');
+    if !suffix.is_empty() {
+        base.extend(suffix.split('.').map(str::to_string));
+    }
+    let resolved = base.join(".");
+    if resolved.starts_with(package_name) {
+        resolved
+    } else {
+        format!("{package_name}.{resolved}")
+    }
+}
+
+fn is_python_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn resolve_aliases(entries: &mut Vec<PythonSemanticEntry>, mut pending: Vec<AliasSpec>) {
+    pending.sort_by(|a, b| {
+        a.module_path
+            .cmp(&b.module_path)
+            .then_with(|| a.public_name.cmp(&b.public_name))
+            .then_with(|| a.target_path.cmp(&b.target_path))
+    });
+    pending.dedup_by(|a, b| {
+        a.module_path == b.module_path
+            && a.public_name == b.public_name
+            && a.target_path == b.target_path
+    });
+
+    loop {
+        let mut remaining = Vec::new();
+        let mut added = 0usize;
+        for alias in pending {
+            let qualified_path = format!("{}.{}", alias.module_path, alias.public_name);
+            if qualified_path == alias.target_path
+                || entries
+                    .iter()
+                    .any(|entry| entry.qualified_path == qualified_path)
+            {
+                continue;
+            }
+            let Some(target) = entries
+                .iter()
+                .find(|entry| entry.qualified_path == alias.target_path)
+                .cloned()
+            else {
+                remaining.push(alias);
+                continue;
+            };
+
+            let mut vector = HashMap::new();
+            accumulate_identifier_tokens(&mut vector, &alias.public_name, 2.4);
+            accumulate_identifier_tokens(&mut vector, &alias.module_path, 0.75);
+            accumulate_identifier_tokens(&mut vector, &target.name, 1.0);
+            accumulate_identifier_tokens(&mut vector, &target.canonical_path, 0.5);
+            if let Some(signature) = &target.signature {
+                accumulate_text_tokens(&mut vector, signature, 0.4);
+            }
+            if let Some(doc) = &target.doc_preview {
+                accumulate_text_tokens(&mut vector, doc, 0.8);
+            }
+
+            entries.push(PythonSemanticEntry {
+                name: alias.public_name.clone(),
+                name_lower: alias.public_name.to_lowercase(),
+                qualified_lower: qualified_path.to_lowercase(),
+                qualified_path,
+                module_path: alias.module_path,
+                kind: "alias".to_string(),
+                result_file: target.result_file,
+                line: target.line,
+                doc_preview: target.doc_preview,
+                signature: target.signature,
+                alias_of: Some(target.canonical_path.clone()),
+                canonical_path: target.canonical_path,
+                read_target: target.read_target,
+                read_path: target.read_path,
+                read_method: target.read_method,
+                vector: SemanticVector::new(vector),
+            });
+            added += 1;
+        }
+        if added == 0 || remaining.is_empty() {
+            break;
+        }
+        pending = remaining;
+    }
 }
 
 fn docstring_for_node(node: &Node, source: &str) -> Option<String> {
@@ -422,9 +792,7 @@ fn clean_docstring(raw: &str) -> String {
         return String::new();
     }
     if lines.len() == 1 {
-        return lines
-            .first()
-            .map_or_else(String::new, |line| line.trim().to_string());
+        return lines[0].trim().to_string();
     }
 
     let mut min_indent: Option<usize> = None;
@@ -438,11 +806,7 @@ fn clean_docstring(raw: &str) -> String {
     let indent = min_indent.unwrap_or(0);
 
     let mut result = Vec::with_capacity(lines.len());
-    result.push(
-        lines
-            .first()
-            .map_or_else(String::new, |line| line.trim().to_string()),
-    );
+    result.push(lines[0].trim().to_string());
     for line in lines.iter().skip(1) {
         result.push(trim_leading_chars(line, indent).trim_end().to_string());
     }
@@ -450,31 +814,14 @@ fn clean_docstring(raw: &str) -> String {
 }
 
 fn strip_delimited(trimmed: &str) -> Option<&str> {
-    const DELIMS: [&str; 4] = ["\"\"\"", "'''", "\"", "'"];
-    for delim in DELIMS {
-        if let Some(inner) = trimmed
-            .strip_prefix(delim)
-            .and_then(|value| value.strip_suffix(delim))
-        {
-            return Some(inner);
+    const DELIMS: [(&str, usize); 4] = [("\"\"\"", 3), ("'''", 3), ("\"", 1), ("'", 1)];
+    for (delim, count) in DELIMS {
+        if trimmed.starts_with(delim) && trimmed.ends_with(delim) && trimmed.len() >= count * 2 {
+            let end = trimmed.len() - count;
+            return Some(&trimmed[count..end]);
         }
     }
     None
-}
-
-fn snippet_for_node(node: &Node, lines: &[&str], start_row: usize) -> Option<String> {
-    if start_row >= lines.len() {
-        return None;
-    }
-    let end_row = node.end_position().row;
-    let end = end_row.min(start_row.saturating_add(MAX_SNIPPET_LINES));
-    let snippet = lines
-        .get(start_row..=end.min(lines.len().saturating_sub(1)))?
-        .iter()
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(snippet)
 }
 
 fn trim_preview(doc: &str, max_chars: usize) -> String {
@@ -491,7 +838,7 @@ fn trim_leading_chars(value: &str, count: usize) -> &str {
         return value;
     }
     match value.char_indices().nth(count) {
-        Some((byte_index, _)) => value.get(byte_index..).unwrap_or_default(),
+        Some((byte_index, _)) => &value[byte_index..],
         None => "",
     }
 }
@@ -529,8 +876,8 @@ fn module_path(package_name: &str, package_root: &Path, file: &Path) -> Result<S
         }
     }
     if let Some(last) = components.last_mut() {
-        if let Some(module) = Path::new(last).file_stem().and_then(|stem| stem.to_str()) {
-            *last = module.to_string();
+        if last.ends_with(".py") {
+            let _ = last.split_off(last.len() - 3);
         }
     }
     let suffix = components
@@ -550,11 +897,19 @@ fn accumulate_identifier_tokens(target: &mut HashMap<String, f32>, ident: &str, 
         return;
     }
     let lower = ident.to_lowercase();
-    *target.entry(lower).or_insert(0.0) += weight;
+    *target.entry(lower.clone()).or_insert(0.0) += weight;
 
     for token in split_identifier(ident) {
         *target.entry(token).or_insert(0.0) += weight * 0.8;
     }
+}
+
+fn normalize_symbol_query(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect()
 }
 
 fn accumulate_text_tokens(target: &mut HashMap<String, f32>, text: &str, weight: f32) {
@@ -569,7 +924,12 @@ fn accumulate_text_tokens(target: &mut HashMap<String, f32>, text: &str, weight:
 
 fn build_text_vector(text: &str, main_weight: f32, phrase_bonus: f32) -> HashMap<String, f32> {
     let mut vector = HashMap::new();
-    let tokens = split_freeform(text);
+    let mut tokens = split_freeform(text);
+    for token in split_identifier(text) {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
     for token in &tokens {
         if is_stop_word(token) {
             continue;
@@ -578,10 +938,8 @@ fn build_text_vector(text: &str, main_weight: f32, phrase_bonus: f32) -> HashMap
     }
     for window in tokens.windows(2) {
         if window.iter().all(|tok| !is_stop_word(tok)) {
-            if let [first, second] = window {
-                let phrase = format!("{first} {second}");
-                *vector.entry(phrase).or_insert(0.0) += phrase_bonus;
-            }
+            let phrase = format!("{} {}", window[0], window[1]);
+            *vector.entry(phrase).or_insert(0.0) += phrase_bonus;
         }
     }
     vector
@@ -591,7 +949,7 @@ fn split_identifier(ident: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in ident.chars() {
-        if ch == '_' || ch == '.' {
+        if !ch.is_alphanumeric() {
             if !current.is_empty() {
                 tokens.push(current.to_lowercase());
                 current.clear();
@@ -613,7 +971,7 @@ fn split_identifier(ident: &str) -> Vec<String> {
 fn split_freeform(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .map(|token| token.to_lowercase())
         .collect()
 }
 
@@ -656,13 +1014,6 @@ fn is_stop_word(token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        reason = "test assertions intentionally fail fast"
-    )]
-
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
@@ -734,6 +1085,15 @@ def deactivate_user(user_id: str) -> None:
             .expect("expected AccountManager class");
         assert_eq!(manager.kind, "class");
         assert!(manager.doc_preview.unwrap().contains("lifecycle"));
+
+        let method = index
+            .search("onboarding email", 10)
+            .into_iter()
+            .find(|res| res.qualified_path.ends_with("AccountManager.create"))
+            .expect("class method should be indexed");
+        assert_eq!(method.kind, "method");
+        assert_eq!(method.item_name, "create");
+        assert!(method.source_preview.is_none());
     }
 
     #[test]
@@ -794,5 +1154,87 @@ def render_blocks():
         assert_eq!(preview.chars().count(), MAX_DOC_PREVIEW_CHARS + 1);
         assert!(preview.ends_with('…'));
         assert!(!preview.contains(&tmp.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn aliases_resolve_to_canonical_symbols_with_focused_read_hints() {
+        let tmp = tempdir().unwrap();
+        let pkg_root = tmp.path().join("sample_pkg");
+        fs::create_dir_all(pkg_root.join("uncertainty")).unwrap();
+        fs::create_dir_all(pkg_root.join("instruments")).unwrap();
+
+        write_file(&pkg_root.join("__init__.py"), "");
+        write_file(
+            &pkg_root.join("uncertainty/__init__.py"),
+            "from .quantity import Quantity\n",
+        );
+        write_file(
+            &pkg_root.join("uncertainty/quantity.py"),
+            r#"
+class Quantity:
+    def __float__(self) -> float:
+        """Return the nominal value as a float."""
+        return 1.0
+"#,
+        );
+        write_file(
+            &pkg_root.join("instruments/supply.py"),
+            "from ..uncertainty import Quantity as MeasurementQuantity\n",
+        );
+
+        let index = PythonSemanticIndex::build("sample_pkg", &pkg_root).unwrap();
+        let result = index
+            .search("MeasurementQuantity", 5)
+            .into_iter()
+            .next()
+            .expect("alias should be searchable");
+
+        assert_eq!(result.item_name, "MeasurementQuantity");
+        assert_eq!(result.kind, "alias");
+        assert_eq!(
+            result.alias_of.as_deref(),
+            Some("sample_pkg.uncertainty.quantity.Quantity")
+        );
+        assert_eq!(result.read.target, "class_methods");
+        assert_eq!(result.read.path, "uncertainty/quantity.py#Quantity");
+
+        let float_method = index
+            .search("Quantity __float__", 5)
+            .into_iter()
+            .next()
+            .expect("dunder method should rank first");
+        assert_eq!(float_method.item_name, "__float__");
+        assert_eq!(float_method.read.target, "class_method");
+        assert_eq!(float_method.read.method.as_deref(), Some("__float__"));
+    }
+
+    #[test]
+    fn qualified_class_tokens_disambiguate_same_named_methods() {
+        let tmp = tempdir().unwrap();
+        let pkg_root = tmp.path().join("sample_pkg");
+        fs::create_dir_all(&pkg_root).unwrap();
+        write_file(&pkg_root.join("__init__.py"), "");
+        write_file(
+            &pkg_root.join("devices.py"),
+            r#"
+class WaveformGenerator:
+    def get_output_state(self):
+        return False
+
+class PowerSupply:
+    def get_output_state(self):
+        return True
+"#,
+        );
+
+        let index = PythonSemanticIndex::build("sample_pkg", &pkg_root).unwrap();
+        let result = index
+            .search("PowerSupply get_output_state", 2)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(result
+            .qualified_path
+            .ends_with("PowerSupply.get_output_state"));
     }
 }

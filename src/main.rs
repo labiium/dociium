@@ -264,6 +264,22 @@ enum Commands {
         #[arg(long)]
         private: bool,
 
+        /// Include package-local methods inherited from base classes
+        #[arg(long)]
+        inherited: bool,
+
+        /// Include complete source for every listed method
+        #[arg(long)]
+        source: bool,
+
+        /// Maximum methods to return; omitted returns all methods
+        #[arg(long)]
+        limit: Option<u32>,
+
+        /// Number of methods to skip
+        #[arg(long, default_value = "0")]
+        offset: u32,
+
         /// Context path (project directory)
         #[arg(long, default_value = ".")]
         context: String,
