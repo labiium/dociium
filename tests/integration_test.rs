@@ -626,6 +626,7 @@ async fn test_read_router_validates_target_params() {
             package: "requests".to_string(),
             path: "api.py#get".to_string(),
             language: Some(ImplementationLanguage::Python),
+            path_language: None,
             context_path: None,
         }))
         .await;
@@ -673,6 +674,7 @@ class Oscilloscope:
             package: "pytestlab".to_string(),
             path: "instruments/Oscilloscope.Oscilloscope".to_string(),
             language: None,
+            path_language: None,
             version: None,
             context_lines: None,
             context_path: Some(package_dir.path().to_string_lossy().to_string()),
@@ -754,6 +756,148 @@ fn test_canonical_prompt_payloads_match_strict_schemas() {
     assert!(serde_json::from_value::<ReadParams>(missing_crate).is_err());
 }
 
+#[test]
+fn test_read_implementation_accepts_redundant_path_language() {
+    let params = serde_json::json!({
+        "target": "implementation",
+        "package": "pytestlab",
+        "path": "bench.py#SafetyLimitError",
+        "language": "python",
+        "path_language": "python"
+    });
+
+    let parsed = serde_json::from_value::<ReadParams>(params).unwrap();
+    match parsed {
+        ReadParams::Implementation {
+            language,
+            path_language,
+            ..
+        } => {
+            assert_eq!(language, Some(ImplementationLanguage::Python));
+            assert_eq!(path_language, Some(ImplementationLanguage::Python));
+        }
+        other => panic!("unexpected params: {other:?}"),
+    }
+}
+
+#[test]
+fn test_read_source_accepts_path_language_alias() {
+    let params = serde_json::json!({
+        "target": "source",
+        "package": "pytestlab",
+        "path": "bench.py#SafetyLimitError",
+        "path_language": "python"
+    });
+
+    let parsed = serde_json::from_value::<ReadParams>(params).unwrap();
+    match parsed {
+        ReadParams::Source {
+            language,
+            path_language,
+            ..
+        } => {
+            assert_eq!(language, None);
+            assert_eq!(path_language, Some(ReadLanguage::Python));
+        }
+        other => panic!("unexpected params: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_read_cache_status_reports_raw_counters_without_mutating_them() {
+    let (server, _cache_dir) = create_test_server_with_config(ToolConfig::rust_only())
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let params = serde_json::from_value::<ReadParams>(serde_json::json!({
+            "target": "cache_status"
+        }))
+        .unwrap();
+        let response = server.read(Parameters(params)).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(&get_text_content(&response)).unwrap();
+        assert_eq!(status["hits"], 0);
+        assert_eq!(status["misses"], 0);
+        assert_eq!(status["writes"], 0);
+        assert_eq!(status["requests"], 0);
+        assert_eq!(status["total_entries"], 0);
+    }
+}
+
+#[tokio::test]
+async fn test_read_python_source_and_implementation_path_language_aliases() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let package_dir = TempDir::new().unwrap();
+    fs::write(
+        package_dir.path().join("bench.py"),
+        "class SafetyLimitError(Exception):\n    \"\"\"Raised at a safety limit.\"\"\"\n",
+    )
+    .unwrap();
+    let _env = EnvVarGuard::set("DOC_PYTHON_PACKAGE_PATH_PYTESTLAB", package_dir.path());
+    let (server, _temp_dir) = create_test_server_with_config(ToolConfig::python_only())
+        .await
+        .unwrap();
+
+    for target in ["source", "implementation"] {
+        let params = serde_json::json!({
+            "target": target,
+            "package": "pytestlab",
+            "path": "bench.py#SafetyLimitError",
+            "path_language": "python",
+            "context_path": package_dir.path(),
+        });
+        let parsed = serde_json::from_value::<ReadParams>(params).unwrap();
+        let response = server.read(Parameters(parsed)).await.unwrap();
+        assert!(
+            is_successful(&response),
+            "{target} alias read failed: {response:?}"
+        );
+        let text = get_text_content(&response);
+        assert!(
+            text.contains("class SafetyLimitError"),
+            "{target} alias read returned unexpected content: {text}"
+        );
+        assert!(
+            text.contains("\"language\":\"python\"") || text.contains("\"language\": \"python\""),
+            "{target} alias did not route to Python: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_read_python_source_and_implementation_accept_search_result_symbol_paths() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let package_dir = TempDir::new().unwrap();
+    let instruments = package_dir.path().join("instruments");
+    fs::create_dir_all(&instruments).unwrap();
+    fs::write(
+        instruments.join("operation_contract.py"),
+        "class OperationDescriptor:\n    \"\"\"Describes a safe operation.\"\"\"\n",
+    )
+    .unwrap();
+    let _env = EnvVarGuard::set("DOC_PYTHON_PACKAGE_PATH_PYTESTLAB", package_dir.path());
+    let (server, _temp_dir) = create_test_server_with_config(ToolConfig::python_only())
+        .await
+        .unwrap();
+
+    for target in ["source", "implementation"] {
+        let params = serde_json::json!({
+            "target": target,
+            "package": "pytestlab",
+            "path": "pytestlab.instruments.operation_contract.OperationDescriptor",
+            "language": "python",
+            "context_path": package_dir.path(),
+        });
+        let parsed = serde_json::from_value::<ReadParams>(params).unwrap();
+        let response = server.read(Parameters(parsed)).await.unwrap();
+        assert!(
+            is_successful(&response),
+            "{target} qualified-symbol read failed: {response:?}"
+        );
+        assert!(get_text_content(&response).contains("class OperationDescriptor"));
+    }
+}
+
 #[tokio::test]
 async fn test_read_source_routes_node_and_rejects_escape_paths() {
     let _env_lock = ENV_LOCK.lock().await;
@@ -777,6 +921,7 @@ async fn test_read_source_routes_node_and_rejects_escape_paths() {
             package: "testpkg".to_string(),
             path: "index.js".to_string(),
             language: Some(ReadLanguage::Node),
+            path_language: None,
             version: None,
             context_lines: None,
             context_path: None,
@@ -792,6 +937,7 @@ async fn test_read_source_routes_node_and_rejects_escape_paths() {
             package: "testpkg".to_string(),
             path: "../outside.js".to_string(),
             language: Some(ReadLanguage::Node),
+            path_language: None,
             version: None,
             context_lines: None,
             context_path: None,

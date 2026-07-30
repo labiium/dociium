@@ -1,5 +1,7 @@
 use dociium::doc_engine::cache::Cache;
-use dociium::doc_engine::types::{CacheConfig, ItemDoc, SearchIndexData, SearchIndexItem};
+use dociium::doc_engine::types::{
+    CacheConfig, ItemDoc, SearchIndexData, SearchIndexItem, SourceSnippet,
+};
 use tempfile::tempdir;
 
 /// Helper to build a basic ItemDoc for tests
@@ -14,6 +16,18 @@ fn sample_item_doc() -> ItemDoc {
         signature: Some("fn test()".to_string()),
         examples: vec![],
         see_also: vec![],
+    }
+}
+
+fn sample_source_snippet(context_lines: u32) -> SourceSnippet {
+    SourceSnippet {
+        code: "pub fn cached() {}".to_string(),
+        file: "src/lib.rs".to_string(),
+        line_start: 4,
+        line_end: 4,
+        context_lines,
+        highlighted_line: Some(4),
+        language: "rust".to_string(),
     }
 }
 
@@ -64,6 +78,71 @@ fn test_item_cache_roundtrip() {
         .unwrap();
     assert!(retrieved.is_some());
     assert_eq!(retrieved.unwrap().path, "test::function");
+}
+
+#[test]
+fn test_source_cache_roundtrip_identity_and_crate_invalidation() {
+    let temp_dir = tempdir().unwrap();
+    let cache = Cache::new(temp_dir.path()).unwrap();
+    cache
+        .store_source_snippet(
+            "source_crate",
+            "1.0.0",
+            "module::cached",
+            2,
+            &sample_source_snippet(2),
+        )
+        .unwrap();
+
+    let hit = cache
+        .get_source_snippet("source_crate", "1.0.0", "module::cached", 2)
+        .unwrap()
+        .expect("same resource/version/item/context should hit");
+    assert_eq!(hit.code, "pub fn cached() {}");
+    assert!(cache
+        .get_source_snippet("source_crate", "2.0.0", "module::cached", 2)
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .get_source_snippet("source_crate", "1.0.0", "module::other", 2)
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .get_source_snippet("source_crate", "1.0.0", "module::cached", 3)
+        .unwrap()
+        .is_none());
+
+    cache.clear_crate("source_crate").unwrap();
+    assert!(cache
+        .get_source_snippet("source_crate", "1.0.0", "module::cached", 2)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn test_source_disk_cache_is_bounded() {
+    let temp_dir = tempdir().unwrap();
+    let cache = Cache::with_config(
+        temp_dir.path(),
+        CacheConfig {
+            max_memory_entries: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for item in ["first", "second"] {
+        cache
+            .store_source_snippet("bounded", "1.0.0", item, 1, &sample_source_snippet(1))
+            .unwrap();
+    }
+
+    let source_files = std::fs::read_dir(temp_dir.path().join("sources"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .count();
+    assert_eq!(source_files, 1);
 }
 
 #[test]
@@ -188,6 +267,10 @@ fn test_cache_hit_miss_metrics() {
     assert!(miss2.is_none());
 
     let stats = cache.get_enhanced_stats().unwrap();
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.misses, 2);
+    assert_eq!(stats.writes, 1);
+    assert_eq!(stats.requests, 3);
     assert!(
         stats.hit_rate > 0.30 && stats.hit_rate < 0.40,
         "expected hit_rate near 0.333, got {}",

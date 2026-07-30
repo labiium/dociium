@@ -15,7 +15,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use tokio::fs;
 
 /// The complete MCP tool surface exposed to agents.
@@ -44,6 +44,7 @@ each variant has its own REQUIRED fields. Send exactly the fields the variant re
 - target=class_methods  -> {target, package, path, [language], [include_private], [limit], [context_path]}
 - target=class_method   -> {target, package, path, method, [language], [context_path]}
 - target=crate_info     -> {target, package}                                         crate metadata
+- target=cache_status   -> {target}                                                  cache counters and occupancy
 
 ## Common mistakes to avoid
 - `search target=symbols` REQUIRES `package`. There is no default — supply the crate name.
@@ -401,6 +402,12 @@ pub enum ReadParams {
         /// Language of the package: rust (default), python, or node.
         #[serde(default)]
         language: Option<ReadLanguage>,
+        /// Backward-compatible alias emitted by some tool-calling models.
+        ///
+        /// When both fields are present, the canonical `language` field takes
+        /// precedence.
+        #[serde(default)]
+        path_language: Option<ReadLanguage>,
         /// Optional crate version (Rust only).
         version: Option<String>,
         /// Context lines around the snippet (Rust only); defaults to 5, max 100.
@@ -418,6 +425,9 @@ pub enum ReadParams {
         /// Language: python (default) or node.
         #[serde(default)]
         language: Option<ImplementationLanguage>,
+        /// Backward-compatible alias emitted by some tool-calling models.
+        #[serde(default)]
+        path_language: Option<ImplementationLanguage>,
         /// Optional project root for virtualenv or monorepo resolution.
         context_path: Option<String>,
     },
@@ -471,6 +481,8 @@ pub enum ReadParams {
         /// Crate name.
         package: String,
     },
+    /// Read cache counters and occupancy without mutating cache state. Example: `{"target":"cache_status"}`.
+    CacheStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -629,6 +641,12 @@ fn validate_crate_name(name: &str) -> Result<(), ErrorData> {
 
 fn validate_crate_version(version: Option<&str>) -> Result<(), ErrorData> {
     if let Some(version) = version {
+        // `latest` is a supported moving request alias at the MCP boundary.
+        // DocEngine resolves it to an exact registry version before any cache
+        // lookup; the lower-level exact-version validator must remain strict.
+        if version.eq_ignore_ascii_case("latest") {
+            return Ok(());
+        }
         crate::doc_engine::finder::validate_rust_version(version)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
     }
@@ -779,19 +797,102 @@ fn infer_source_language(config: &ToolConfig) -> ReadLanguage {
     ReadLanguage::Rust
 }
 
-fn normalize_python_source_path(path: &str) -> Option<String> {
+fn normalize_python_source_path(package: &str, path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('#') || trimmed.ends_with(".py") {
         return None;
     }
 
-    let (module_path, item_name) = trimmed.rsplit_once('.')?;
+    let package_prefix = format!("{}.", package.trim());
+    let relative = trimmed.strip_prefix(&package_prefix).unwrap_or(trimmed);
+    let (module_path, item_name) = relative.rsplit_once('.')?;
     if module_path.is_empty() || item_name.is_empty() {
         return None;
     }
 
     let relative_path = format!("{}.py", module_path.replace('.', "/"));
     Some(format!("{relative_path}#{item_name}"))
+}
+
+fn target_is_enabled(tool_name: &str, target: &str, config: &ToolConfig) -> bool {
+    match (tool_name, target) {
+        ("search", "crates" | "symbols" | "trait_impls" | "impls_for_type") => config.rust_enabled,
+        ("search", "code") => config.python_enabled,
+        ("read", "item_doc" | "crate_info") => config.rust_enabled,
+        ("read", "implementation") => config.python_enabled || config.node_enabled,
+        ("read", "class_methods" | "class_method") => config.python_enabled,
+        ("read", "cache_status") => config.cache_enabled,
+        ("read", "source" | "imports") => {
+            config.rust_enabled || config.python_enabled || config.node_enabled
+        }
+        _ => false,
+    }
+}
+
+fn retain_enabled_enum_values(
+    schema: &mut serde_json::Map<String, serde_json::Value>,
+    definition_name: &str,
+    enabled: impl Fn(&str) -> bool,
+) {
+    for definitions_key in ["$defs", "definitions"] {
+        let Some(definition) = schema
+            .get_mut(definitions_key)
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|definitions| definitions.get_mut(definition_name))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        if let Some(values) = definition
+            .get_mut("enum")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            values.retain(|value| value.as_str().is_some_and(&enabled));
+        }
+    }
+}
+
+fn tool_for_config(mut tool: rmcp::model::Tool, config: &ToolConfig) -> rmcp::model::Tool {
+    let mut schema = (*tool.input_schema).clone();
+    if let Some(branches) = schema
+        .get_mut("oneOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        branches.retain(|branch| {
+            branch
+                .pointer("/properties/target/const")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|target| target_is_enabled(tool.name.as_ref(), target, config))
+        });
+    }
+
+    retain_enabled_enum_values(&mut schema, "ReadLanguage", |language| {
+        config.allows_language(language)
+    });
+    retain_enabled_enum_values(&mut schema, "ImplementationLanguage", |language| {
+        matches!(language, "python" if config.python_enabled)
+            || matches!(language, "node" if config.node_enabled)
+    });
+    tool.input_schema = Arc::new(schema);
+
+    if tool.name == "read" && !config.rust_enabled {
+        let enabled_languages = [
+            config.python_enabled.then_some("Python"),
+            config.node_enabled.then_some("Node"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("/");
+        let existing = tool.description.as_deref().unwrap_or_default();
+        tool.description = Some(Cow::Owned(format!(
+            "{enabled_languages}-only runtime: Rust targets item_doc and crate_info are unavailable. \
+             For Python, use target=source or target=implementation with a package-relative \
+             file.py#Symbol path. {existing}"
+        )));
+    }
+
+    tool
 }
 
 #[tool_router]
@@ -913,7 +1014,7 @@ impl RustDocsMcpServer {
 
     /// Fetch documentation/source or resolve a specific item.
     #[tool(
-        description = "Read a known documentation or source target. Pick the variant that matches your intent — each branch declares its own required fields, so the schema tells you exactly what to send. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata)."
+        description = "Read a known documentation, source, or operational status target. Pick the variant that matches your intent — each branch declares its own required fields, so the schema tells you exactly what to send. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata), cache_status (read-only cache counters and occupancy)."
     )]
     pub async fn read(&self, params: Parameters<ReadParams>) -> Result<CallToolResult, ErrorData> {
         match params.0 {
@@ -933,11 +1034,14 @@ impl RustDocsMcpServer {
                 package,
                 path,
                 language,
+                path_language,
                 version,
                 context_lines,
                 context_path,
             } => {
-                let language = language.unwrap_or_else(|| infer_source_language(&self.config));
+                let language = language
+                    .or(path_language)
+                    .unwrap_or_else(|| infer_source_language(&self.config));
                 self.ensure_language_enabled(language.as_str())?;
                 match language {
                     ReadLanguage::Python | ReadLanguage::Node => {
@@ -948,7 +1052,8 @@ impl RustDocsMcpServer {
                             ));
                         }
                         let implementation_path = if language == ReadLanguage::Python {
-                            normalize_python_source_path(&path).unwrap_or_else(|| path.clone())
+                            normalize_python_source_path(&package, &path)
+                                .unwrap_or_else(|| path.clone())
                         } else {
                             path.clone()
                         };
@@ -1025,9 +1130,17 @@ impl RustDocsMcpServer {
                 package,
                 path,
                 language,
+                path_language,
                 context_path,
             } => {
-                let language = language.unwrap_or(ImplementationLanguage::Python);
+                let language = language
+                    .or(path_language)
+                    .unwrap_or(ImplementationLanguage::Python);
+                let path = if language == ImplementationLanguage::Python {
+                    normalize_python_source_path(&package, &path).unwrap_or(path)
+                } else {
+                    path
+                };
                 self.get_implementation(Parameters(GetImplementationParams {
                     language: language.as_str().to_string(),
                     package_name: package,
@@ -1103,6 +1216,12 @@ impl RustDocsMcpServer {
             ReadParams::CrateInfo { package } => {
                 self.crate_info(Parameters(CrateInfoParams { name: package }))
                     .await
+            }
+            ReadParams::CacheStatus => {
+                let stats = self.engine.get_cache_stats().await.map_err(|e| {
+                    ErrorData::internal_error(format!("Failed to retrieve cache status: {e}"), None)
+                })?;
+                to_tool_result(&stats, "cache status")
             }
         }
     }
@@ -1961,6 +2080,7 @@ impl ServerHandler for RustDocsMcpServer {
         let filtered_tools: Vec<rmcp::model::Tool> = all_tools
             .into_iter()
             .filter(|tool| self.config.is_advertised(tool.name.as_ref()))
+            .map(|tool| tool_for_config(tool, &self.config))
             .collect();
 
         Ok(rmcp::model::ListToolsResult {
@@ -2178,6 +2298,7 @@ mod tests {
         let read_schema = serde_json::to_string(&schemars::schema_for!(ReadParams)).unwrap();
         assert!(read_schema.contains("class_methods"));
         assert!(read_schema.contains("crate_info"));
+        assert!(read_schema.contains("cache_status"));
         assert!(!read_schema.contains("source_snippet"));
         assert!(!read_schema.contains("resolve_imports"));
     }
@@ -2239,6 +2360,7 @@ mod tests {
         assert_eq!(
             discriminators,
             vec![
+                "cache_status".to_string(),
                 "class_method".to_string(),
                 "class_methods".to_string(),
                 "crate_info".to_string(),
@@ -2247,6 +2369,93 @@ mod tests {
                 "item_doc".to_string(),
                 "source".to_string(),
             ]
+        );
+    }
+
+    fn advertised_targets(tool: rmcp::model::Tool) -> Vec<String> {
+        let mut targets = tool
+            .input_schema
+            .get("oneOf")
+            .and_then(|value| value.as_array())
+            .expect("tool schema must be a discriminated union")
+            .iter()
+            .filter_map(|branch| {
+                branch
+                    .pointer("/properties/target/const")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>();
+        targets.sort();
+        targets
+    }
+
+    fn configured_tool(name: &str, config: ToolConfig) -> rmcp::model::Tool {
+        let tool = RustDocsMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .expect("registered tool");
+        tool_for_config(tool, &config)
+    }
+
+    #[test]
+    fn python_only_schemas_do_not_advertise_rust_targets() {
+        let search = configured_tool("search", ToolConfig::python_only());
+        assert_eq!(advertised_targets(search), vec!["code"]);
+
+        let read = configured_tool("read", ToolConfig::python_only());
+        assert_eq!(
+            advertised_targets(read.clone()),
+            vec![
+                "class_method",
+                "class_methods",
+                "implementation",
+                "imports",
+                "source",
+            ]
+        );
+        let rendered = serde_json::to_string(&read.input_schema).unwrap();
+        assert!(!rendered.contains("\"item_doc\""));
+        assert!(!rendered.contains("\"crate_info\""));
+        assert!(!rendered.contains("\"rust\""));
+        assert!(read
+            .description
+            .as_deref()
+            .is_some_and(|description| description.contains("Python-only runtime")));
+    }
+
+    #[test]
+    fn no_rust_schema_keeps_enabled_non_rust_and_cache_targets() {
+        let config = ToolConfig::all().apply_disables(true, false, false, false);
+        let read = configured_tool("read", config);
+        let targets = advertised_targets(read);
+        assert!(targets.contains(&"source".to_string()));
+        assert!(targets.contains(&"implementation".to_string()));
+        assert!(targets.contains(&"class_method".to_string()));
+        assert!(targets.contains(&"cache_status".to_string()));
+        assert!(!targets.contains(&"item_doc".to_string()));
+        assert!(!targets.contains(&"crate_info".to_string()));
+    }
+
+    #[test]
+    fn python_symbol_paths_are_package_relative() {
+        assert_eq!(
+            normalize_python_source_path(
+                "pytestlab",
+                "pytestlab.instruments.operation_contract.OperationDescriptor"
+            )
+            .as_deref(),
+            Some("instruments/operation_contract.py#OperationDescriptor")
+        );
+        assert_eq!(
+            normalize_python_source_path("pytestlab", "pytestlab.bench.SafetyLimitError")
+                .as_deref(),
+            Some("bench.py#SafetyLimitError")
+        );
+        assert_eq!(
+            normalize_python_source_path("pytestlab", "bench.SafetyLimitError").as_deref(),
+            Some("bench.py#SafetyLimitError")
         );
     }
 
@@ -2418,6 +2627,8 @@ mod tests {
         assert!(validate_package_name("node", "@scope/package").is_ok());
         assert!(validate_package_name("node", "../../package").is_err());
         assert!(validate_crate_version(Some("1.0.0")).is_ok());
+        assert!(validate_crate_version(Some("latest")).is_ok());
+        assert!(validate_crate_version(Some("LATEST")).is_ok());
         assert!(validate_crate_version(Some("../1.0.0")).is_err());
     }
 

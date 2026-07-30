@@ -4,16 +4,18 @@ use anyhow::{Context, Result};
 use crates_io_api::{AsyncClient, CratesQuery, Sort};
 use flate2::read::GzDecoder;
 use governor::{Quota, RateLimiter};
+use lru::LruCache;
 use reqwest::Client;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use std::fmt;
-use std::num::NonZeroU32;
-use std::time::Duration;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::{Duration, Instant};
 use tar::Archive;
 use tempfile::TempDir;
+use tokio::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
 use crate::doc_engine::types::*;
@@ -30,6 +32,7 @@ pub struct Fetcher {
     client: AsyncClient,
     http_client: Client,
     rate_limiter: ApiRateLimiter,
+    crate_search_cache: Mutex<LruCache<String, (Instant, Vec<CrateSearchResult>)>>,
 }
 
 impl fmt::Debug for Fetcher {
@@ -60,6 +63,9 @@ impl Fetcher {
             client,
             http_client,
             rate_limiter,
+            crate_search_cache: Mutex::new(LruCache::new(
+                NonZeroUsize::new(128).expect("crate search cache capacity is nonzero"),
+            )),
         }
     }
 
@@ -69,6 +75,18 @@ impl Fetcher {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let bounded_limit = limit.min(100);
+        let cache_key = format!("{}|{bounded_limit}", query.trim().to_ascii_lowercase());
+        {
+            let mut cache = self.crate_search_cache.lock().await;
+            if let Some((inserted, results)) = cache.get(&cache_key) {
+                if inserted.elapsed() <= Duration::from_secs(5 * 60) {
+                    return Ok(results.clone());
+                }
+                cache.pop(&cache_key);
+            }
+        }
+
         // Wait for rate limit
         self.rate_limiter.until_ready().await;
 
@@ -77,7 +95,7 @@ impl Fetcher {
         let crates_query = CratesQuery::builder()
             .search(query)
             .sort(Sort::Relevance)
-            .page_size(u64::from(limit.min(100)));
+            .page_size(u64::from(bounded_limit));
 
         let response = self
             .client
@@ -103,6 +121,10 @@ impl Fetcher {
         }
 
         info!("Found {} crates for query: {}", results.len(), query);
+        self.crate_search_cache
+            .lock()
+            .await
+            .put(cache_key, (Instant::now(), results.clone()));
         Ok(results)
     }
 
@@ -246,23 +268,9 @@ impl Fetcher {
     #[instrument(skip(self), fields(name = %name))]
     pub async fn get_latest_version(&self, name: &str) -> Result<Version> {
         debug!("Getting latest version for: {}", name);
-
-        // Wait for rate limit
-        self.rate_limiter.until_ready().await;
-
-        debug!("Fetching basic crate info for: {}", name);
-
-        let response = tokio::time::timeout(Duration::from_secs(10), self.client.get_crate(name))
-            .await
-            .context("Timeout getting latest version")?
-            .with_context(|| format!("Failed to get crate info for: {name}"))?;
-
-        let version = Version::parse(&response.crate_data.max_version).with_context(|| {
-            format!(
-                "Invalid version format: {}",
-                response.crate_data.max_version
-            )
-        })?;
+        let latest = self.get_latest_version_string(name).await?;
+        let version =
+            Version::parse(&latest).with_context(|| format!("Invalid version format: {latest}"))?;
 
         debug!("Latest version for {}: {}", name, version);
         Ok(version)
@@ -278,10 +286,36 @@ impl Fetcher {
 
         debug!("Fetching basic crate info for: {}", name);
 
-        let response = tokio::time::timeout(Duration::from_secs(10), self.client.get_crate(name))
-            .await
-            .context("Timeout getting latest version string")?
-            .with_context(|| format!("Failed to get crate info for: {name}"))?;
+        #[derive(Deserialize)]
+        struct CrateMetadata {
+            max_version: String,
+        }
+
+        #[derive(Deserialize)]
+        struct CrateMetadataEnvelope {
+            #[serde(rename = "crate")]
+            crate_data: CrateMetadata,
+        }
+
+        let url = format!("https://crates.io/api/v1/crates/{name}");
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.http_client
+                .get(url)
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "dociium/2.0 (https://github.com/lambdaclass/dociium)",
+                )
+                .send(),
+        )
+        .await
+        .context("Timeout getting latest version string")?
+        .with_context(|| format!("Failed to request crate info for: {name}"))?
+        .error_for_status()
+        .with_context(|| format!("Failed to get crate info for: {name}"))?
+        .json::<CrateMetadataEnvelope>()
+        .await
+        .with_context(|| format!("Failed to decode crate info for: {name}"))?;
 
         debug!(
             "Latest version for {}: {}",

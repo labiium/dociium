@@ -14,6 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -63,7 +64,6 @@ pub struct DocEngine {
     cache: Arc<cache::Cache>,
     index: Arc<IndexCore>,
     memory_cache: Arc<Mutex<LruCache<String, Arc<CrateDocumentation>>>>,
-    version_cache: Arc<Mutex<LruCache<String, String>>>,
     python_semantic_cache: Arc<Mutex<LruCache<String, Arc<PythonSemanticIndex>>>>,
     pub python_processor: Arc<processors::python::PythonProcessor>,
     node_processor: Arc<processors::node::NodeProcessor>,
@@ -91,7 +91,6 @@ impl DocEngine {
         let cache = Arc::new(cache::Cache::new(cache_dir)?);
         let index = Arc::new(IndexCore::new(cache_dir.join("index"))?);
         let memory_cache = Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(100).unwrap())));
-        let version_cache = Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1000).unwrap())));
         let python_semantic_cache =
             Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())));
         let python_processor = Arc::new(processors::python::PythonProcessor);
@@ -106,7 +105,6 @@ impl DocEngine {
             cache,
             index,
             memory_cache,
-            version_cache,
             python_semantic_cache,
             python_processor,
             node_processor,
@@ -147,6 +145,37 @@ impl DocEngine {
         self.fetcher.crate_info(name).await
     }
 
+    async fn resolve_requested_version(
+        &self,
+        crate_name: &str,
+        requested_version: Option<&str>,
+    ) -> Result<String> {
+        Self::resolve_requested_version_with(requested_version, || async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.fetcher.get_latest_version_string(crate_name),
+            )
+            .await
+            .context("Timeout getting latest version")?
+            .context("Failed to get latest version")
+        })
+        .await
+    }
+
+    async fn resolve_requested_version_with<F, Fut>(
+        requested_version: Option<&str>,
+        fetch_latest: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<String>>,
+    {
+        match requested_version {
+            Some(version) if !version.eq_ignore_ascii_case("latest") => Ok(version.to_string()),
+            _ => fetch_latest().await,
+        }
+    }
+
     /// Get documentation for a specific item
     pub async fn get_item_doc(
         &self,
@@ -154,34 +183,9 @@ impl DocEngine {
         path: &str,
         version: Option<&str>,
     ) -> Result<ItemDoc> {
-        // Resolve (and possibly cache) the target version first
-        let version_str = if let Some(v) = version {
-            v.to_string()
-        } else {
-            // Version LRU (fast path)
-            if let Some(cached) = {
-                let mut cache = self.version_cache.lock().await;
-                cache.get(crate_name).cloned()
-            } {
-                info!("Using cached version for {}: {}", crate_name, cached);
-                cached
-            } else {
-                info!("Fetching latest version for crate: {}", crate_name);
-                let latest = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    self.fetcher.get_latest_version_string(crate_name),
-                )
-                .await
-                .context("Timeout getting latest version")?
-                .context("Failed to get latest version")?;
-                {
-                    let mut cache = self.version_cache.lock().await;
-                    cache.put(crate_name.to_string(), latest.clone());
-                }
-                info!("Cached version {} for {}", latest, crate_name);
-                latest
-            }
-        };
+        // Resolve moving aliases before any cache lookup. Only the concrete
+        // registry version is admitted as a cache identity.
+        let version_str = self.resolve_requested_version(crate_name, version).await?;
 
         info!(
             "Checkpoint 1: Resolved version {} for {}",
@@ -299,8 +303,62 @@ impl DocEngine {
         context_lines: u32,
         version: Option<&str>,
     ) -> Result<SourceSnippet> {
-        let docs = self.ensure_crate_docs(crate_name, version).await?;
-        docs.source_snippet(item_path, context_lines).await
+        // A moving alias must never be used as an item/source cache key.
+        let resolved_version = self.resolve_requested_version(crate_name, version).await?;
+        if let Some(snippet) = self.cache.get_source_snippet(
+            crate_name,
+            &resolved_version,
+            item_path,
+            context_lines,
+        )? {
+            info!(
+                "Cache hit for source snippet {}@{}::{} (context {})",
+                crate_name, resolved_version, item_path, context_lines
+            );
+            return Ok(snippet);
+        }
+
+        let docs = self
+            .ensure_crate_docs(crate_name, Some(&resolved_version))
+            .await?;
+        let snippet = self
+            .get_or_fetch_source_snippet(
+                &docs.crate_name,
+                &docs.version,
+                item_path,
+                context_lines,
+                docs.source_snippet(item_path, context_lines),
+            )
+            .await?;
+        Ok(snippet)
+    }
+
+    async fn get_or_fetch_source_snippet<F>(
+        &self,
+        crate_name: &str,
+        version: &str,
+        item_path: &str,
+        context_lines: u32,
+        fetch: F,
+    ) -> Result<SourceSnippet>
+    where
+        F: Future<Output = Result<SourceSnippet>>,
+    {
+        if let Some(snippet) =
+            self.cache
+                .get_source_snippet(crate_name, version, item_path, context_lines)?
+        {
+            info!(
+                "Cache hit for source snippet {}@{}::{} (context {})",
+                crate_name, version, item_path, context_lines
+            );
+            return Ok(snippet);
+        }
+
+        let snippet = fetch.await?;
+        self.cache
+            .store_source_snippet(crate_name, version, item_path, context_lines, &snippet)?;
+        Ok(snippet)
     }
 
     /// Search for symbols within a crate
@@ -1689,7 +1747,11 @@ impl DocEngine {
         crate_name: &str,
         version: Option<&str>,
     ) -> Result<Arc<CrateDocumentation>> {
-        let cache_key = format!("{}@{}", crate_name, version.unwrap_or("latest"));
+        // Resolve `None` and the explicit `latest` alias before consulting any
+        // memory or persistent cache. This keeps all documentation cache keys
+        // immutable and makes a registry version advance immediately visible.
+        let target_version = self.resolve_requested_version(crate_name, version).await?;
+        let cache_key = format!("{crate_name}@{target_version}");
 
         // Check memory cache first
         {
@@ -1698,16 +1760,6 @@ impl DocEngine {
                 return Ok(Arc::clone(docs));
             }
         }
-
-        // Get crate information
-        let crate_info = self.fetcher.crate_info(crate_name).await?;
-        let target_version = if let Some(v) = version {
-            v.to_string()
-        } else {
-            crate_info.latest_version
-        };
-
-        let _cache_key_versioned = format!("{crate_name}@{target_version}");
 
         // Check if we have cached search index data
         if let Some(search_data) = self.cache.get_crate_index(crate_name, &target_version)? {
@@ -1753,10 +1805,6 @@ impl DocEngine {
         {
             let mut mem = self.memory_cache.lock().await;
             mem.clear();
-        }
-        {
-            let mut versions = self.version_cache.lock().await;
-            versions.clear();
         }
         {
             let mut python = self.python_semantic_cache.lock().await;
@@ -1911,24 +1959,13 @@ impl CrateDocumentation {
         item_path: &str,
         context_lines: u32,
     ) -> Result<SourceSnippet> {
-        // Find the item in the search index
-        if let Some(item) = self.find_item_by_path(item_path)? {
-            // For now, we return a placeholder since source code access
-            // requires additional implementation beyond docs.rs scraping
-            Ok(SourceSnippet {
-                code: format!(
-                    "// Source code for {item_path}\n// (Source code viewing not yet implemented for docs.rs scraping)"
-                ),
-                file: format!("{}.rs", item.name),
-                line_start: 1,
-                line_end: context_lines,
-                context_lines,
-                highlighted_line: Some(1),
-                language: "rust".to_string(),
-            })
-        } else {
-            Err(anyhow::anyhow!("Item not found: {}", item_path))
+        if self.find_item_by_path(item_path)?.is_none() {
+            return Err(anyhow::anyhow!("Item not found: {}", item_path));
         }
+        let scraper = scraper::DocsRsScraper::new();
+        scraper
+            .fetch_source_snippet(&self.crate_name, &self.version, item_path, context_lines)
+            .await
     }
 
     /// Search for symbols within the crate
@@ -1961,8 +1998,16 @@ impl CrateDocumentation {
 
     /// Find an item by its path in search index data
     fn find_item_by_path(&self, path: &str) -> Result<Option<SearchIndexItem>> {
+        let requested = path
+            .strip_prefix(&format!("{}::", self.crate_name))
+            .unwrap_or(path);
         for item in &self.search_index_data.items {
-            if item.path == path || item.path.ends_with(&format!("::{}", item.name)) {
+            let indexed = item
+                .path
+                .strip_prefix(&format!("{}::", self.crate_name))
+                .unwrap_or(&item.path);
+            let legacy_full_path = format!("{indexed}::{}", item.name);
+            if indexed == requested || legacy_full_path == requested {
                 return Ok(Some(item.clone()));
             }
         }
@@ -1984,6 +2029,158 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let engine = DocEngine::new(temp_dir.path()).await;
         assert!(engine.is_ok());
+    }
+
+    #[tokio::test]
+    async fn repeated_source_read_fetches_once_and_reuses_persistent_cache() {
+        let temp_dir = tempdir().unwrap();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let make_snippet = || SourceSnippet {
+            code: "pub struct Cached;".to_string(),
+            file: "src/lib.rs".to_string(),
+            line_start: 10,
+            line_end: 10,
+            context_lines: 2,
+            highlighted_line: Some(10),
+            language: "rust".to_string(),
+        };
+
+        let engine = DocEngine::new(temp_dir.path()).await.unwrap();
+        let first = engine
+            .get_or_fetch_source_snippet("cache-fixture", "1.2.3", "module::Cached", 2, async {
+                fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(make_snippet())
+            })
+            .await
+            .unwrap();
+        let after_cold = engine.get_cache_stats().await.unwrap();
+        assert_eq!(after_cold.hits, 0);
+        assert_eq!(after_cold.misses, 1);
+        assert_eq!(after_cold.writes, 1);
+        assert_eq!(after_cold.requests, 1);
+        assert!(after_cold.total_entries >= 2);
+
+        let second = engine
+            .get_or_fetch_source_snippet("cache-fixture", "1.2.3", "module::Cached", 2, async {
+                fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(make_snippet())
+            })
+            .await
+            .unwrap();
+        let after_warm = engine.get_cache_stats().await.unwrap();
+        assert_eq!(after_warm.hits, 1);
+        assert_eq!(after_warm.misses, 1);
+        assert_eq!(after_warm.writes, 1);
+        assert_eq!(after_warm.requests, 2);
+
+        let restarted_engine = DocEngine::new(temp_dir.path()).await.unwrap();
+        let after_restart = restarted_engine
+            .get_or_fetch_source_snippet("cache-fixture", "1.2.3", "module::Cached", 2, async {
+                fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(make_snippet())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.code, "pub struct Cached;");
+        assert_eq!(second.code, first.code);
+        assert_eq!(after_restart.code, first.code);
+    }
+
+    #[tokio::test]
+    async fn latest_resolution_advance_never_returns_a_stale_source_alias() {
+        let temp_dir = tempdir().unwrap();
+        let engine = DocEngine::new(temp_dir.path()).await.unwrap();
+        let latest_calls = std::sync::atomic::AtomicUsize::new(0);
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+
+        let first_version = DocEngine::resolve_requested_version_with(Some("latest"), || async {
+            latest_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("1.0.0".to_string())
+        })
+        .await
+        .unwrap();
+        let first = engine
+            .get_or_fetch_source_snippet(
+                "advancing-fixture",
+                &first_version,
+                "module::Current",
+                2,
+                async {
+                    fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(SourceSnippet {
+                        code: "pub const VERSION: &str = \"1.0.0\";".to_string(),
+                        file: "src/lib.rs".to_string(),
+                        line_start: 1,
+                        line_end: 1,
+                        context_lines: 2,
+                        highlighted_line: Some(1),
+                        language: "rust".to_string(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+
+        // Simulate crates.io advancing while the same process and persistent
+        // cache still contain the previous concrete release.
+        let second_version = DocEngine::resolve_requested_version_with(Some("latest"), || async {
+            latest_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("2.0.0".to_string())
+        })
+        .await
+        .unwrap();
+        let second = engine
+            .get_or_fetch_source_snippet(
+                "advancing-fixture",
+                &second_version,
+                "module::Current",
+                2,
+                async {
+                    fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(SourceSnippet {
+                        code: "pub const VERSION: &str = \"2.0.0\";".to_string(),
+                        file: "src/lib.rs".to_string(),
+                        line_start: 1,
+                        line_end: 1,
+                        context_lines: 2,
+                        highlighted_line: Some(1),
+                        language: "rust".to_string(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(latest_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(first_version, "1.0.0");
+        assert_eq!(second_version, "2.0.0");
+        assert!(first.code.contains("1.0.0"));
+        assert!(second.code.contains("2.0.0"));
+        assert!(
+            engine
+                .cache
+                .get_source_snippet("advancing-fixture", "latest", "module::Current", 2)
+                .unwrap()
+                .is_none(),
+            "the moving alias must never be admitted to the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_version_resolution_does_not_call_latest_metadata() {
+        let latest_calls = std::sync::atomic::AtomicUsize::new(0);
+        let resolved = DocEngine::resolve_requested_version_with(Some("1.2.3"), || async {
+            latest_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("9.9.9".to_string())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(resolved, "1.2.3");
+        assert_eq!(latest_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

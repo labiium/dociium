@@ -19,7 +19,7 @@ use tracing::{debug, info};
 use super::CrateDocumentation;
 use crate::doc_engine::types::{
     CacheConfig, CacheOperation, CacheOperationResult, CacheStatistics, CrateCacheEntry,
-    ItemCacheEntry, ItemDoc, SearchIndexData,
+    ItemCacheEntry, ItemDoc, SearchIndexData, SourceSnippet,
 };
 
 // Removed unused import
@@ -30,6 +30,7 @@ pub struct Cache {
     cache_dir: PathBuf,
     memory_cache: Arc<Mutex<HashMap<String, CachedItem>>>,
     item_cache: Arc<Mutex<HashMap<String, ItemCacheEntry>>>,
+    source_cache: Arc<Mutex<HashMap<String, SourceCacheEntry>>>,
     crate_cache: Arc<Mutex<HashMap<String, CrateCacheEntry>>>,
     config: CacheConfig,
     stats: Arc<Mutex<InternalCacheStats>>,
@@ -40,6 +41,7 @@ pub struct Cache {
 struct InternalCacheStats {
     hits: u64,
     misses: u64,
+    writes: u64,
     evictions: u64,
     total_requests: u64,
 }
@@ -50,6 +52,12 @@ struct CachedItem {
     data: Vec<u8>,
     last_accessed: SystemTime,
     size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SourceCacheEntry {
+    snippet: SourceSnippet,
+    cached_at: SystemTime,
 }
 
 /// Serializable cache entry
@@ -77,11 +85,13 @@ impl Cache {
 
         // Create subdirectories for different cache types
         fs::create_dir_all(cache_dir.join("items"))?;
+        fs::create_dir_all(cache_dir.join("sources"))?;
         fs::create_dir_all(cache_dir.join("crates"))?;
         fs::create_dir_all(cache_dir.join("indexes"))?;
 
         let memory_cache = Arc::new(Mutex::new(HashMap::new()));
         let item_cache = Arc::new(Mutex::new(HashMap::new()));
+        let source_cache = Arc::new(Mutex::new(HashMap::new()));
         let crate_cache = Arc::new(Mutex::new(HashMap::new()));
         let stats = Arc::new(Mutex::new(InternalCacheStats::default()));
 
@@ -89,6 +99,7 @@ impl Cache {
             cache_dir,
             memory_cache,
             item_cache,
+            source_cache,
             crate_cache,
             config,
             stats,
@@ -473,6 +484,105 @@ impl Cache {
         Ok(None)
     }
 
+    /// Store a rendered docs.rs source snippet.
+    ///
+    /// The identity includes the crate resource, exact resolved version, item
+    /// path, and requested context. Source entries use their own bounded cache
+    /// namespace so they participate in normal clear/cleanup operations without
+    /// colliding with item documentation.
+    pub fn store_source_snippet(
+        &self,
+        crate_name: &str,
+        version: &str,
+        item_path: &str,
+        context_lines: u32,
+        snippet: &SourceSnippet,
+    ) -> Result<()> {
+        let cache_key = Self::source_cache_key(crate_name, version, item_path, context_lines);
+        let entry = SourceCacheEntry {
+            snippet: snippet.clone(),
+            cached_at: SystemTime::now(),
+        };
+
+        {
+            let mut cache = self.source_cache.lock().unwrap();
+            let capacity = self.config.max_memory_entries.max(1);
+            if cache.len() >= capacity && !cache.contains_key(&cache_key) {
+                self.evict_source_cache_entries(&mut cache, (capacity / 4).max(1));
+            }
+            cache.insert(cache_key.clone(), entry.clone());
+        }
+
+        let serialized = bincode::serialize(&entry)?;
+        let compressed = if self.config.enable_compression {
+            self._compress_data(&serialized)?
+        } else {
+            serialized
+        };
+        let file_path = self.source_cache_path(crate_name, version, &cache_key);
+        fs::write(&file_path, compressed)?;
+        self.enforce_source_disk_bounds()?;
+
+        debug!("Stored source snippet for: {}", cache_key);
+        self.increment_stat("puts");
+        Ok(())
+    }
+
+    /// Retrieve a rendered docs.rs source snippet if its versioned cache entry
+    /// has not expired.
+    pub fn get_source_snippet(
+        &self,
+        crate_name: &str,
+        version: &str,
+        item_path: &str,
+        context_lines: u32,
+    ) -> Result<Option<SourceSnippet>> {
+        let cache_key = Self::source_cache_key(crate_name, version, item_path, context_lines);
+
+        {
+            let mut cache = self.source_cache.lock().unwrap();
+            if let Some(entry) = cache.get(&cache_key).cloned() {
+                if self.cache_entry_is_expired(entry.cached_at) {
+                    cache.remove(&cache_key);
+                } else {
+                    debug!("Source cache hit (memory) for: {}", cache_key);
+                    self.increment_stat("hits");
+                    return Ok(Some(entry.snippet));
+                }
+            }
+        }
+
+        let file_path = self.source_cache_path(crate_name, version, &cache_key);
+        if file_path.exists() {
+            let compressed = fs::read(&file_path)?;
+            let serialized = if self.config.enable_compression {
+                self._decompress_data(&compressed)?
+            } else {
+                compressed
+            };
+
+            if let Ok(entry) = bincode::deserialize::<SourceCacheEntry>(&serialized) {
+                if self.cache_entry_is_expired(entry.cached_at) {
+                    fs::remove_file(&file_path)?;
+                } else {
+                    let mut cache = self.source_cache.lock().unwrap();
+                    let capacity = self.config.max_memory_entries.max(1);
+                    if cache.len() >= capacity {
+                        self.evict_source_cache_entries(&mut cache, (capacity / 4).max(1));
+                    }
+                    cache.insert(cache_key.clone(), entry.clone());
+                    debug!("Source cache hit (disk) for: {}", cache_key);
+                    self.increment_stat("hits");
+                    return Ok(Some(entry.snippet));
+                }
+            }
+        }
+
+        debug!("Source cache miss for: {}", cache_key);
+        self.increment_stat("misses");
+        Ok(None)
+    }
+
     /// Store crate-level search index data
     pub fn store_crate_index(
         &self,
@@ -585,13 +695,18 @@ impl Cache {
             item_cache.clear();
         }
         {
+            let mut source_cache = self.source_cache.lock().unwrap();
+            items_affected += source_cache.len();
+            source_cache.clear();
+        }
+        {
             let mut crate_cache = self.crate_cache.lock().unwrap();
             items_affected += crate_cache.len();
             crate_cache.clear();
         }
 
         // Clear disk cache
-        for subdir in &["items", "crates", "indexes"] {
+        for subdir in &["items", "sources", "crates", "indexes"] {
             let dir_path = self.cache_dir.join(subdir);
             if dir_path.exists() {
                 for entry in fs::read_dir(&dir_path)? {
@@ -662,6 +777,20 @@ impl Cache {
         }
 
         {
+            let mut source_cache = self.source_cache.lock().unwrap();
+            let keys_to_remove: Vec<String> = source_cache
+                .keys()
+                .filter(|key| key.starts_with(&format!("{crate_name}@")))
+                .cloned()
+                .collect();
+
+            for key in keys_to_remove {
+                source_cache.remove(&key);
+                items_affected += 1;
+            }
+        }
+
+        {
             let mut crate_cache = self.crate_cache.lock().unwrap();
             let keys_to_remove: Vec<String> = crate_cache
                 .keys()
@@ -676,7 +805,7 @@ impl Cache {
         }
 
         // Clear from disk cache
-        for subdir in &["items", "crates", "indexes"] {
+        for subdir in &["items", "sources", "crates", "indexes"] {
             let dir_path = self.cache_dir.join(subdir);
             if dir_path.exists() {
                 for entry in fs::read_dir(&dir_path)? {
@@ -715,9 +844,10 @@ impl Cache {
 
     /// Get enhanced cache statistics
     pub fn get_enhanced_stats(&self) -> Result<CacheStatistics> {
-        let (memory_entries, memory_size, item_entries, crate_entries) = {
+        let (memory_entries, memory_size, item_entries, source_entries, crate_entries) = {
             let memory_cache = self.memory_cache.lock().unwrap();
             let item_cache = self.item_cache.lock().unwrap();
+            let source_cache = self.source_cache.lock().unwrap();
             let crate_cache = self.crate_cache.lock().unwrap();
 
             let memory_size = memory_cache.values().map(|item| item.size as u64).sum();
@@ -726,6 +856,7 @@ impl Cache {
                 memory_cache.len(),
                 memory_size,
                 item_cache.len(),
+                source_cache.len(),
                 crate_cache.len(),
             )
         };
@@ -735,7 +866,7 @@ impl Cache {
 
         // Count disk entries
         let mut disk_entries = 0;
-        for subdir in &["items", "crates", "indexes"] {
+        for subdir in &["items", "sources", "crates", "indexes"] {
             let dir_path = self.cache_dir.join(subdir);
             if dir_path.exists() {
                 for entry in fs::read_dir(&dir_path)? {
@@ -746,11 +877,12 @@ impl Cache {
             }
         }
 
-        let (hits, _misses, evictions, total_requests) = {
+        let (hits, misses, writes, evictions, total_requests) = {
             let stats = self.stats.lock().unwrap();
             (
                 stats.hits,
                 stats.misses,
+                stats.writes,
                 stats.evictions,
                 stats.total_requests,
             )
@@ -768,8 +900,16 @@ impl Cache {
         let oldest_entry_age_hours = self.calculate_oldest_entry_age()?;
 
         Ok(CacheStatistics {
-            total_entries: memory_entries + item_entries + crate_entries + disk_entries,
-            memory_entries: memory_entries + item_entries + crate_entries,
+            hits,
+            misses,
+            writes,
+            requests: total_requests,
+            total_entries: memory_entries
+                + item_entries
+                + source_entries
+                + crate_entries
+                + disk_entries,
+            memory_entries: memory_entries + item_entries + source_entries + crate_entries,
             disk_entries,
             total_size_bytes: memory_size + disk_size,
             memory_size_bytes: memory_size,
@@ -841,6 +981,40 @@ impl Cache {
             }
         }
 
+        let sources_dir = self.cache_dir.join("sources");
+        if sources_dir.exists() {
+            for entry in fs::read_dir(&sources_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    let expired = fs::read(&path)
+                        .ok()
+                        .and_then(|compressed| {
+                            if self.config.enable_compression {
+                                self._decompress_data(&compressed).ok()
+                            } else {
+                                Some(compressed)
+                            }
+                        })
+                        .and_then(|serialized| {
+                            bincode::deserialize::<SourceCacheEntry>(&serialized).ok()
+                        })
+                        .is_none_or(|entry| self.cache_entry_is_expired(entry.cached_at));
+                    if expired {
+                        if let Ok(metadata) = path.metadata() {
+                            size_freed += metadata.len();
+                        }
+                        fs::remove_file(&path)?;
+                        items_affected += 1;
+                    }
+                }
+            }
+            self.source_cache
+                .lock()
+                .unwrap()
+                .retain(|_, entry| !self.cache_entry_is_expired(entry.cached_at));
+        }
+
         if items_affected > 0 {
             info!(
                 "Cleaned up {} expired cache entries, freed {} bytes",
@@ -890,6 +1064,88 @@ impl Cache {
         debug!("Evicted {} entries from item cache", count);
     }
 
+    fn evict_source_cache_entries(
+        &self,
+        cache: &mut HashMap<String, SourceCacheEntry>,
+        count: usize,
+    ) {
+        let mut entries: Vec<_> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.cached_at))
+            .collect();
+        entries.sort_by_key(|(_, cached_at)| *cached_at);
+
+        for (key, _) in entries.into_iter().take(count) {
+            cache.remove(&key);
+        }
+
+        self.increment_stat("evictions");
+        debug!("Evicted {} entries from source cache", count);
+    }
+
+    fn source_cache_key(
+        crate_name: &str,
+        version: &str,
+        item_path: &str,
+        context_lines: u32,
+    ) -> String {
+        format!("{crate_name}@{version}::docs.rs-source::{item_path}::context={context_lines}")
+    }
+
+    fn source_cache_path(&self, crate_name: &str, version: &str, cache_key: &str) -> PathBuf {
+        let digest = format!("{:x}", sha2::Sha256::digest(cache_key.as_bytes()));
+        let resource = self.sanitize_filename(&format!("{crate_name}@{version}"));
+        self.cache_dir
+            .join("sources")
+            .join(format!("{resource}__docs.rs-source__{digest}.source"))
+    }
+
+    fn cache_entry_is_expired(&self, cached_at: SystemTime) -> bool {
+        let ttl = Duration::from_secs(self.config.entry_ttl_hours.saturating_mul(3600));
+        SystemTime::now()
+            .duration_since(cached_at)
+            .is_ok_and(|age| age > ttl)
+    }
+
+    fn enforce_source_disk_bounds(&self) -> Result<()> {
+        let sources_dir = self.cache_dir.join("sources");
+        let mut entries = fs::read_dir(&sources_dir)?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then_some((
+                    entry.path(),
+                    metadata.modified().ok(),
+                    metadata.len(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, modified, _)| *modified);
+
+        let max_entries = self.config.max_memory_entries.max(1);
+        let max_bytes = self
+            .config
+            .max_disk_size_mb
+            .saturating_mul(1024)
+            .saturating_mul(1024);
+        let mut total_bytes = self.calculate_disk_usage()?;
+        let mut evicted = 0usize;
+        while entries.len() > max_entries || total_bytes > max_bytes {
+            let Some((path, _, size)) = entries.first().cloned() else {
+                break;
+            };
+            fs::remove_file(path)?;
+            entries.remove(0);
+            total_bytes = total_bytes.saturating_sub(size);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.increment_stat("evictions");
+            debug!("Evicted {} source cache files", evicted);
+        }
+        Ok(())
+    }
+
     /// Increment cache statistics
     /// Only count GET operations (hits/misses) toward total_requests so that
     /// hit_rate = hits / (hits + misses). Puts/evictions are excluded from the
@@ -906,7 +1162,7 @@ impl Cache {
                 stats.total_requests += 1;
             }
             "evictions" => stats.evictions += 1,
-            "puts" => {} // excluded from denominator
+            "puts" => stats.writes += 1, // excluded from denominator
             _ => {}
         }
     }
@@ -916,7 +1172,7 @@ impl Cache {
         let mut oldest = SystemTime::now();
 
         // Check all cache directories
-        for subdir in &["items", "crates", "indexes"] {
+        for subdir in &["items", "sources", "crates", "indexes"] {
             let dir_path = self.cache_dir.join(subdir);
             if dir_path.exists() {
                 for entry in fs::read_dir(&dir_path)? {

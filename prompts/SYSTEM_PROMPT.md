@@ -32,6 +32,7 @@ Older language-specific MCP tool names such as `semantic_search`, `get_implement
 - `class_methods` - list methods for a Python class
 - `class_method` - read one Python class method
 - `crate_info` - read crate metadata
+- `cache_status` - read cache hit, miss, write, request, and occupancy counters
 
 Routing is explicit: always provide `target`. `read` target `source` defaults to Rust
 unless the server is running in a single-language mode; implementation and Python

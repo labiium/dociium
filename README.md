@@ -87,7 +87,13 @@ Direct CLI subcommands remain available for manual use.
 
 `search` targets: `crates`, `symbols`, `code`, `trait_impls`, `impls_for_type`.
 
-`read` targets: `item_doc`, `source`, `implementation`, `imports`, `class_methods`, `class_method`, `crate_info`.
+`read` targets: `item_doc`, `source`, `implementation`, `imports`, `class_methods`, `class_method`, `crate_info`, `cache_status`.
+
+`read` with `{"target":"cache_status"}` returns read-only `hits`, `misses`,
+`writes`, and `requests` counters plus cache occupancy. This can verify a cold
+lookup (`misses` and `writes` increase) followed by a warm replay (`hits`
+increases while `writes` stays fixed). Counters are process-local and reset on
+engine startup or a full cache clear.
 
 Routing is explicit: always provide `target`. `read` target `source` defaults to
 Rust unless the server is running in a single-language mode; implementation and

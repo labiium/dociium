@@ -315,6 +315,11 @@ pub struct FetchMetrics {
 /// Cache statistics and metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStatistics {
+    /// Process-local counters since engine startup or the last full cache clear.
+    pub hits: u64,
+    pub misses: u64,
+    pub writes: u64,
+    pub requests: u64,
     pub total_entries: usize,
     pub memory_entries: usize,
     pub disk_entries: usize,
