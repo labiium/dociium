@@ -15,11 +15,13 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 use tokio::fs;
 
 /// The complete MCP tool surface exposed to agents.
 const DEFAULT_ADVERTISED_TOOLS: &[&str] = &["search", "read"];
+static IMPORT_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
 
 /// Sent once during MCP `initialize`. Encodes the per-target required-field
 /// rules so the model has them in context even if it doesn't parse every
@@ -54,6 +56,10 @@ each variant has its own REQUIRED fields. Send exactly the fields the variant re
 - For Rust, paths use `::`: `tokio::sync::Mutex`.";
 
 /// Configuration for selective tool enablement
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public configuration preserves independent language feature flags"
+)]
 #[derive(Debug, Clone)]
 pub struct ToolConfig {
     /// Enable Rust-specific tools
@@ -68,7 +74,8 @@ pub struct ToolConfig {
 
 impl ToolConfig {
     /// Create a config with all tools enabled
-    pub fn all() -> Self {
+    #[must_use]
+    pub const fn all() -> Self {
         Self {
             rust_enabled: true,
             python_enabled: true,
@@ -78,7 +85,8 @@ impl ToolConfig {
     }
 
     /// Create a config with only Rust tools enabled
-    pub fn rust_only() -> Self {
+    #[must_use]
+    pub const fn rust_only() -> Self {
         Self {
             rust_enabled: true,
             python_enabled: false,
@@ -88,7 +96,8 @@ impl ToolConfig {
     }
 
     /// Create a config with only Python tools enabled
-    pub fn python_only() -> Self {
+    #[must_use]
+    pub const fn python_only() -> Self {
         Self {
             rust_enabled: false,
             python_enabled: true,
@@ -98,7 +107,8 @@ impl ToolConfig {
     }
 
     /// Create a config with only Node.js tools enabled
-    pub fn node_only() -> Self {
+    #[must_use]
+    pub const fn node_only() -> Self {
         Self {
             rust_enabled: false,
             python_enabled: false,
@@ -108,7 +118,12 @@ impl ToolConfig {
     }
 
     /// Apply disablement flags to the config
-    pub fn apply_disables(
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the four independent CLI disable flags"
+    )]
+    pub const fn apply_disables(
         mut self,
         no_rust: bool,
         no_python: bool,
@@ -131,6 +146,9 @@ impl ToolConfig {
     }
 
     /// Validate that at least one category is enabled
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.rust_enabled && !self.python_enabled && !self.node_enabled {
             return Err(anyhow::anyhow!(
@@ -140,6 +158,10 @@ impl ToolConfig {
         Ok(())
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "keeps tool advertisement as part of the configuration API"
+    )]
     fn is_advertised(&self, tool_name: &str) -> bool {
         DEFAULT_ADVERTISED_TOOLS.contains(&tool_name)
     }
@@ -162,10 +184,16 @@ pub struct RustDocsMcpServer {
 }
 
 impl RustDocsMcpServer {
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn new(cache_dir: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::new_with_config(cache_dir, ToolConfig::all()).await
     }
 
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn new_with_config(
         cache_dir: impl AsRef<std::path::Path>,
         config: ToolConfig,
@@ -174,10 +202,12 @@ impl RustDocsMcpServer {
         Ok(Self::from_engine_with_config(engine, config))
     }
 
+    #[must_use]
     pub fn from_engine(engine: Arc<DocEngine>) -> Self {
         Self::from_engine_with_config(engine, ToolConfig::all())
     }
 
+    #[must_use]
     pub fn from_engine_with_config(engine: Arc<DocEngine>, config: ToolConfig) -> Self {
         Self {
             engine,
@@ -196,7 +226,7 @@ pub enum SearchLanguage {
 }
 
 impl SearchLanguage {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
@@ -213,7 +243,7 @@ pub enum ReadLanguage {
 }
 
 impl ReadLanguage {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
@@ -230,7 +260,7 @@ pub enum ImplementationLanguage {
 }
 
 impl ImplementationLanguage {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Python => "python",
             Self::Node => "node",
@@ -245,7 +275,11 @@ pub enum PythonLanguage {
 }
 
 impl PythonLanguage {
-    fn as_str(self) -> &'static str {
+    #[expect(
+        clippy::unused_self,
+        reason = "the one-value language enum intentionally shares the enum conversion API"
+    )]
+    const fn as_str(self) -> &'static str {
         "python"
     }
 }
@@ -365,7 +399,7 @@ pub enum SearchParams {
     TraitImpls {
         /// Crate name, e.g. "serde".
         package: String,
-        /// Fully-qualified trait path, e.g. "std::fmt::Display" or "serde::Serialize".
+        /// Fully-qualified trait path, e.g. "`std::fmt::Display`" or "`serde::Serialize`".
         trait_path: String,
         /// Optional crate version.
         version: Option<String>,
@@ -374,7 +408,7 @@ pub enum SearchParams {
     ImplsForType {
         /// Crate name, e.g. "tokio".
         package: String,
-        /// Fully-qualified type path, e.g. "Vec" or "tokio::sync::Mutex".
+        /// Fully-qualified type path, e.g. "Vec" or "`tokio::sync::Mutex`".
         type_path: String,
         /// Optional crate version.
         version: Option<String>,
@@ -388,7 +422,7 @@ pub enum ReadParams {
     ItemDoc {
         /// Crate name, e.g. "serde".
         package: String,
-        /// Rust item path, e.g. "Serialize" or "tokio::sync::Mutex".
+        /// Rust item path, e.g. "Serialize" or "`tokio::sync::Mutex`".
         path: String,
         /// Optional crate version.
         version: Option<String>,
@@ -397,7 +431,7 @@ pub enum ReadParams {
     Source {
         /// Package or crate name, e.g. "tokio" or "requests".
         package: String,
-        /// Item path. For `language=rust` use a Rust item path like "sync::Mutex::new"; for `language=python` or `language=node` use `file.py#ClassName`.
+        /// Item path. For `language=rust` use a Rust item path like "`sync::Mutex::new`"; for `language=python` or `language=node` use `file.py#ClassName`.
         path: String,
         /// Language of the package: rust (default), python, or node.
         #[serde(default)]
@@ -531,7 +565,7 @@ pub struct GetImplementationParams {
     pub language: String,
     /// Package name as known to its package manager.
     pub package_name: String,
-    /// Item path relative to package root: "path/to/file#item_name".
+    /// Item path relative to package root: "`path/to/file#item_name`".
     pub item_path: String,
     /// Optional project/environment path; defaults to current dir.
     pub context_path: Option<String>,
@@ -709,33 +743,38 @@ fn validate_item_path(path: &str) -> Result<(), ErrorData> {
     Ok(())
 }
 
-/// Validates Python/Node.js item_path to ensure it doesn't include the package name prefix
+/// Validates Python/Node.js `item_path` to ensure it doesn't include the package name prefix
 fn validate_python_item_path(item_path: &str, package_name: &str) -> Result<(), ErrorData> {
     // Check if the path starts with the package name followed by a path separator
     let normalized_package = package_name.trim().to_lowercase().replace(['-', '_'], "");
 
     if let Some(hash_pos) = item_path.find('#') {
-        let file_path = &item_path[..hash_pos];
+        let (file_path, fragment) = item_path
+            .split_at_checked(hash_pos)
+            .ok_or_else(|| ErrorData::invalid_params("Invalid item path byte boundary", None))?;
         let path_parts: Vec<&str> = file_path.split('/').collect();
 
-        if !path_parts.is_empty() {
-            let first_part = path_parts[0].to_lowercase().replace(['-', '_'], "");
+        if let Some(first) = path_parts.first() {
+            let first_part = first.to_lowercase().replace(['-', '_'], "");
 
             // Check if first part matches package name
             if first_part == normalized_package {
                 // Suggest the correct path
                 let suggested_path = if path_parts.len() > 1 {
-                    path_parts[1..].join("/") + &item_path[hash_pos..]
+                    format!(
+                        "{}{}",
+                        path_parts.get(1..).unwrap_or_default().join("/"),
+                        fragment
+                    )
                 } else {
-                    item_path[hash_pos..].to_string()
+                    fragment.to_string()
                 };
 
                 return Err(ErrorData::invalid_params(
                     format!(
-                        "item_path should not include the package name '{}' as a prefix. \
+                        "item_path should not include the package name '{package_name}' as a prefix. \
                          The path is relative to the package root. \
-                         Try using '{}' instead of '{}'",
-                        package_name, suggested_path, item_path
+                         Try using '{suggested_path}' instead of '{item_path}'"
                     ),
                     None,
                 ));
@@ -799,7 +838,12 @@ fn infer_source_language(config: &ToolConfig) -> ReadLanguage {
 
 fn normalize_python_source_path(package: &str, path: &str) -> Option<String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains('#') || trimmed.ends_with(".py") {
+    if trimmed.is_empty()
+        || trimmed.contains('#')
+        || Path::new(trimmed)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
+    {
         return None;
     }
 
@@ -816,11 +860,10 @@ fn normalize_python_source_path(package: &str, path: &str) -> Option<String> {
 
 fn target_is_enabled(tool_name: &str, target: &str, config: &ToolConfig) -> bool {
     match (tool_name, target) {
-        ("search", "crates" | "symbols" | "trait_impls" | "impls_for_type") => config.rust_enabled,
-        ("search", "code") => config.python_enabled,
-        ("read", "item_doc" | "crate_info") => config.rust_enabled,
+        ("search", "crates" | "symbols" | "trait_impls" | "impls_for_type")
+        | ("read", "item_doc" | "crate_info") => config.rust_enabled,
+        ("search", "code") | ("read", "class_methods" | "class_method") => config.python_enabled,
         ("read", "implementation") => config.python_enabled || config.node_enabled,
-        ("read", "class_methods" | "class_method") => config.python_enabled,
         ("read", "cache_status") => config.cache_enabled,
         ("read", "source" | "imports") => {
             config.rust_enabled || config.python_enabled || config.node_enabled
@@ -1074,7 +1117,9 @@ impl RustDocsMcpServer {
                                     find_python_package_path_with_context(&package, Some(&context)),
                                 ReadLanguage::Node => crate::doc_engine::finder::
                                     find_node_package_path(&package, &context),
-                                ReadLanguage::Rust => unreachable!(),
+                                ReadLanguage::Rust => Err(anyhow::anyhow!(
+                                    "Rust source reads do not use local package resolution"
+                                )),
                             }
                             .map_err(|e| {
                                 ErrorData::internal_error(
@@ -1229,6 +1274,9 @@ impl RustDocsMcpServer {
 
 impl RustDocsMcpServer {
     /// Search for crates on crates.io
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_crates(
         &self,
         params: Parameters<SearchCratesParams>,
@@ -1277,6 +1325,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get detailed information about a specific crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn crate_info(
         &self,
         params: Parameters<CrateInfoParams>,
@@ -1296,6 +1347,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get documentation for a specific item in a crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_item_doc(
         &self,
         params: Parameters<GetItemDocParams>,
@@ -1343,6 +1397,9 @@ impl RustDocsMcpServer {
     }
 
     /// List all implementations of a trait
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_trait_impls(
         &self,
         params: Parameters<ListTraitImplsParams>,
@@ -1380,6 +1437,9 @@ impl RustDocsMcpServer {
     }
 
     /// List all trait implementations for a specific type
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_impls_for_type(
         &self,
         params: Parameters<ListImplsForTypeParams>,
@@ -1417,6 +1477,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get source code snippet for an item
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn source_snippet(
         &self,
         params: Parameters<SourceSnippetParams>,
@@ -1464,6 +1527,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get the implementation and documentation for a code item from a local environment
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_implementation(
         &self,
         params: Parameters<GetImplementationParams>,
@@ -1525,6 +1591,13 @@ impl RustDocsMcpServer {
     }
 
     /// Resolve import statements to concrete symbol source locations (best-effort).
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "request validation and bounded worker orchestration form one handler boundary"
+    )]
     pub async fn resolve_imports(
         &self,
         params: Parameters<crate::doc_engine::types::ImportResolutionParams>,
@@ -1555,7 +1628,9 @@ impl RustDocsMcpServer {
             .import_line
             .as_deref()
             .or(p.code_block.as_deref())
-            .expect("exactly one import input was validated");
+            .ok_or_else(|| {
+                ErrorData::invalid_params("Exactly one import input must be provided", None)
+            })?;
         if input.len() > crate::doc_engine::types::MAX_IMPORT_INPUT_BYTES {
             return Err(ErrorData::invalid_params(
                 format!(
@@ -1603,8 +1678,6 @@ impl RustDocsMcpServer {
 
         let package = p.package.clone();
         let engine = Arc::clone(&self.engine);
-        static IMPORT_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
         let workers =
             Arc::clone(IMPORT_WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))));
         let permit = workers.try_acquire_owned().map_err(|_| {
@@ -1616,15 +1689,13 @@ impl RustDocsMcpServer {
             let _permit = permit;
             engine.resolve_imports_sync_with_cancel(&p, Some(&worker_cancelled))
         });
-        let joined = match tokio::time::timeout(std::time::Duration::from_secs(30), task).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Err(ErrorData::internal_error(
-                    "Timeout resolving imports (exceeded 30s)".to_string(),
-                    None,
-                ));
-            }
+        let Ok(joined) = tokio::time::timeout(std::time::Duration::from_secs(30), task).await
+        else {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(ErrorData::internal_error(
+                "Timeout resolving imports (exceeded 30s)".to_string(),
+                None,
+            ));
         };
         let response = joined
             .map_err(|e| {
@@ -1641,6 +1712,9 @@ impl RustDocsMcpServer {
     }
 
     /// Search for symbols within a crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_symbols(
         &self,
         params: Parameters<SearchSymbolsParams>,
@@ -1728,6 +1802,9 @@ impl RustDocsMcpServer {
     }
 
     /// Perform semantic semantic search across local language packages (Python support).
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn semantic_search(
         &self,
         params: Parameters<SemanticSearchParams>,
@@ -1784,10 +1861,10 @@ impl RustDocsMcpServer {
                 &normalized_language,
                 package_name.trim(),
                 query.trim(),
-                search_limit as usize,
+                usize::try_from(search_limit).unwrap_or(usize::MAX),
                 context_path
                     .as_deref()
-                    .map(|s| s.trim())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty()),
             ),
         )
@@ -1795,8 +1872,7 @@ impl RustDocsMcpServer {
         .map_err(|_| {
             ErrorData::internal_error(
                 format!(
-                    "Timeout performing semantic search in package '{}' for query '{}'",
-                    package_name, query
+                    "Timeout performing semantic search in package '{package_name}' for query '{query}'"
                 ),
                 None,
             )
@@ -1812,6 +1888,9 @@ impl RustDocsMcpServer {
     }
 
     /// List all methods of a class
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_class_methods(
         &self,
         params: Parameters<ListClassMethodsParams>,
@@ -1865,7 +1944,7 @@ impl RustDocsMcpServer {
                 None,
             ));
         }
-        let cap = limit.unwrap_or(10) as usize;
+        let cap = usize::try_from(limit.unwrap_or(10)).unwrap_or(usize::MAX);
         methods.truncate(cap);
 
         let result = json!({
@@ -1878,6 +1957,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get a specific method from a class
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_class_method(
         &self,
         params: Parameters<GetClassMethodParams>,
@@ -1926,6 +2008,9 @@ impl RustDocsMcpServer {
     }
 
     /// Search code across a package
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_package_code(
         &self,
         params: Parameters<SearchPackageCodeParams>,
@@ -1964,7 +2049,7 @@ impl RustDocsMcpServer {
 
         let context = self.engine.resolve_context_dir(context_path.as_deref());
 
-        let search_limit = limit.unwrap_or(10) as usize;
+        let search_limit = usize::try_from(limit.unwrap_or(10)).unwrap_or(usize::MAX);
         if search_limit == 0 || search_limit > 100 {
             return Err(ErrorData::invalid_params(
                 "limit must be between 1 and 100",
@@ -1985,6 +2070,9 @@ impl RustDocsMcpServer {
     }
 
     /// Get cache statistics
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_cache_stats(
         &self,
         _params: Parameters<CacheStatsParams>,
@@ -2003,6 +2091,9 @@ impl RustDocsMcpServer {
     }
 
     /// Clear cache entries
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn clear_cache(
         &self,
         params: Parameters<ClearCacheParams>,
@@ -2029,6 +2120,9 @@ impl RustDocsMcpServer {
     }
 
     /// Cleanup expired cache entries
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn cleanup_cache(
         &self,
         _params: Parameters<CacheStatsParams>,
@@ -2050,7 +2144,7 @@ impl RustDocsMcpServer {
 impl ServerHandler for RustDocsMcpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
-            protocol_version: Default::default(),
+            protocol_version: rmcp::model::ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             server_info: Implementation {
                 name: "dociium".to_string(),
@@ -2104,6 +2198,14 @@ impl ServerHandler for RustDocsMcpServer {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
     // ===== ToolConfig Tests =====
@@ -2318,7 +2420,7 @@ mod tests {
                 branch
                     .pointer("/properties/target/const")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
                     .expect("each branch must declare a target const discriminator")
             })
             .collect();
@@ -2351,7 +2453,7 @@ mod tests {
                 branch
                     .pointer("/properties/target/const")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
                     .expect("each branch must declare a target const discriminator")
             })
             .collect();
@@ -2372,7 +2474,7 @@ mod tests {
         );
     }
 
-    fn advertised_targets(tool: rmcp::model::Tool) -> Vec<String> {
+    fn advertised_targets(tool: &rmcp::model::Tool) -> Vec<String> {
         let mut targets = tool
             .input_schema
             .get("oneOf")
@@ -2390,23 +2492,23 @@ mod tests {
         targets
     }
 
-    fn configured_tool(name: &str, config: ToolConfig) -> rmcp::model::Tool {
+    fn configured_tool(name: &str, config: &ToolConfig) -> rmcp::model::Tool {
         let tool = RustDocsMcpServer::tool_router()
             .list_all()
             .into_iter()
             .find(|tool| tool.name == name)
             .expect("registered tool");
-        tool_for_config(tool, &config)
+        tool_for_config(tool, config)
     }
 
     #[test]
     fn python_only_schemas_do_not_advertise_rust_targets() {
-        let search = configured_tool("search", ToolConfig::python_only());
-        assert_eq!(advertised_targets(search), vec!["code"]);
+        let search = configured_tool("search", &ToolConfig::python_only());
+        assert_eq!(advertised_targets(&search), vec!["code"]);
 
-        let read = configured_tool("read", ToolConfig::python_only());
+        let read = configured_tool("read", &ToolConfig::python_only());
         assert_eq!(
-            advertised_targets(read.clone()),
+            advertised_targets(&read),
             vec![
                 "class_method",
                 "class_methods",
@@ -2428,8 +2530,8 @@ mod tests {
     #[test]
     fn no_rust_schema_keeps_enabled_non_rust_and_cache_targets() {
         let config = ToolConfig::all().apply_disables(true, false, false, false);
-        let read = configured_tool("read", config);
-        let targets = advertised_targets(read);
+        let read = configured_tool("read", &config);
+        let targets = advertised_targets(&read);
         assert!(targets.contains(&"source".to_string()));
         assert!(targets.contains(&"implementation".to_string()));
         assert!(targets.contains(&"class_method".to_string()));

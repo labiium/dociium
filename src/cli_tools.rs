@@ -6,34 +6,37 @@ use anyhow::{bail, Context, Result};
 use dociium::doc_engine::DocEngine;
 use std::sync::Arc;
 
-/// Validates that item_path doesn't include the package name as a prefix
+/// Validates that `item_path` doesn't include the package name as a prefix
 fn validate_item_path(item_path: &str, package_name: &str) -> Result<()> {
     // Check if the path starts with the package name followed by a path separator
     let normalized_package = package_name.trim().to_lowercase().replace(['-', '_'], "");
 
     if let Some(hash_pos) = item_path.find('#') {
-        let file_path = &item_path[..hash_pos];
+        let (file_path, fragment) = item_path
+            .split_at_checked(hash_pos)
+            .context("Invalid item path byte boundary")?;
         let path_parts: Vec<&str> = file_path.split('/').collect();
 
-        if !path_parts.is_empty() {
-            let first_part = path_parts[0].to_lowercase().replace(['-', '_'], "");
+        if let Some(first) = path_parts.first() {
+            let first_part = first.to_lowercase().replace(['-', '_'], "");
 
             // Check if first part matches package name
             if first_part == normalized_package {
                 // Suggest the correct path
                 let suggested_path = if path_parts.len() > 1 {
-                    path_parts[1..].join("/") + &item_path[hash_pos..]
+                    format!(
+                        "{}{}",
+                        path_parts.get(1..).unwrap_or_default().join("/"),
+                        fragment
+                    )
                 } else {
-                    item_path[hash_pos..].to_string()
+                    fragment.to_string()
                 };
 
                 bail!(
-                    "item_path should not include the package name '{}' as a prefix. \
+                    "item_path should not include the package name '{package_name}' as a prefix. \
                      The path is relative to the package root. \
-                     Try using '{}' instead of '{}'",
-                    package_name,
-                    suggested_path,
-                    item_path
+                     Try using '{suggested_path}' instead of '{item_path}'"
                 );
             }
         }
@@ -43,7 +46,11 @@ fn validate_item_path(item_path: &str, package_name: &str) -> Result<()> {
 }
 
 pub async fn handle_command(cmd: crate::Commands, engine: Arc<DocEngine>) -> Result<()> {
-    use crate::Commands::*;
+    use crate::Commands::{
+        CacheStats, CleanupCache, ClearCache, CrateInfo, GetClassMethod, GetImplementation,
+        GetItemDoc, ListClassMethods, ListImplsForType, ListTraitImpls, SearchCrates,
+        SearchPackageCode, SearchSymbols, SemanticSearch, SourceSnippet,
+    };
 
     match cmd {
         // ===== Rust Documentation Tools =====
@@ -92,7 +99,8 @@ pub async fn handle_command(cmd: crate::Commands, engine: Arc<DocEngine>) -> Res
             limit,
             version,
         } => {
-            let kinds_vec = kinds.map(|k| k.split(',').map(|s| s.to_string()).collect());
+            let kinds_vec =
+                kinds.map(|k| k.split(',').map(std::string::ToString::to_string).collect());
             search_symbols(
                 &crate_name,
                 &query,
@@ -148,7 +156,7 @@ pub async fn handle_command(cmd: crate::Commands, engine: Arc<DocEngine>) -> Res
 
         CleanupCache => cleanup_cache(&engine).await,
 
-        _ => unreachable!("Server commands handled in main"),
+        _ => bail!("Server-only command reached the direct tool dispatcher"),
     }
 }
 
@@ -157,7 +165,7 @@ pub async fn handle_command(cmd: crate::Commands, engine: Arc<DocEngine>) -> Res
 async fn search_crates(query: &str, limit: u32) -> Result<()> {
     use dociium::doc_engine::fetcher::Fetcher;
     use dociium::doc_engine::types::CrateSearchResult;
-    let fetcher = Fetcher::new();
+    let fetcher = Fetcher::new()?;
     let results: Vec<CrateSearchResult> = fetcher
         .search_crates(query, limit)
         .await
@@ -297,13 +305,9 @@ async fn list_class_methods(
     validate_item_path(path, package)?;
 
     // Parse path: "relative/path#ClassName"
-    let parts: Vec<&str> = path.split('#').collect();
-    if parts.len() != 2 {
-        bail!("Path must be in format 'path/to/file#ClassName'");
-    }
-
-    let relative_path = parts[0];
-    let class_name = parts[1];
+    let (relative_path, class_name) = path
+        .split_once('#')
+        .context("Path must be in format 'path/to/file#ClassName'")?;
     let context_path = std::path::PathBuf::from(context);
 
     let methods: Vec<MethodInfo> = engine
@@ -334,13 +338,9 @@ async fn get_class_method(
     validate_item_path(path, package)?;
 
     // Parse path: "relative/path#ClassName"
-    let parts: Vec<&str> = path.split('#').collect();
-    if parts.len() != 2 {
-        bail!("Path must be in format 'path/to/file#ClassName'");
-    }
-
-    let relative_path = parts[0];
-    let class_name = parts[1];
+    let (relative_path, class_name) = path
+        .split_once('#')
+        .context("Path must be in format 'path/to/file#ClassName'")?;
     let context_path = std::path::PathBuf::from(context);
 
     let method: MethodInfo = engine
@@ -381,7 +381,13 @@ async fn search_package_code(
 
     let results: Vec<SearchResult> = engine
         .python_processor
-        .search_package(package, &context_path, pattern, search_mode, limit as usize)
+        .search_package(
+            package,
+            &context_path,
+            pattern,
+            search_mode,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        )
         .await
         .context("Failed to search package code")?;
 
@@ -397,7 +403,13 @@ async fn semantic_search(
     engine: &DocEngine,
 ) -> Result<()> {
     let results = engine
-        .semantic_search("python", package, query, limit as usize, Some(context))
+        .semantic_search(
+            "python",
+            package,
+            query,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+            Some(context),
+        )
         .await
         .context("Failed to perform semantic search")?;
 

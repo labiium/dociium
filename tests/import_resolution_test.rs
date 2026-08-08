@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic_in_result_fn,
+    reason = "integration tests intentionally fail fast on setup and assertion failures"
+)]
+
 //! Comprehensive tests for multi-language import resolution (Rust, Python, Node)
 //!
 //! These tests exercise:
@@ -5,7 +11,7 @@
 //! - Environment variable–based path overrides for Python / Node.
 //! - Cache effectiveness (repeat calls identical).
 //! - Error / malformed input handling.
-//! - Mixed batch (code_block) resolution.
+//! - Mixed batch (`code_block`) resolution.
 //!
 //! NOTE: Tests are intentionally tolerant of platform differences (e.g. absence
 //! of std sources) and focus on structural correctness of responses.
@@ -93,7 +99,7 @@ fn setup_fake_rust_crate(crate_name: &str, version: &str) -> (TempDir, EnvVarGua
     fs::create_dir_all(crate_dir.join("src")).unwrap();
 
     // Add simple crate layout with re-export
-    let lib_rs = r#"
+    let lib_rs = r"
 pub mod inner;
 pub use inner::Thing;
 
@@ -101,7 +107,7 @@ pub mod inner {
     /// A re-exported struct
     pub struct Thing;
 }
-"#;
+";
     fs::write(crate_dir.join("src").join("lib.rs"), lib_rs).unwrap();
     (tmp, guard)
 }
@@ -125,14 +131,14 @@ fn setup_fake_python_package(pkg_name: &str) -> (TempDir, EnvVarGuard) {
     let sub_dir = pkg_dir.join("sub");
     fs::create_dir_all(&sub_dir).unwrap();
 
-    let init_root = r#"
+    let init_root = r"
 from .sub import Greeter
 def utility(): return 1
-"#;
-    let init_sub = r#"
+";
+    let init_sub = r"
 class Greeter:
     pass
-"#;
+";
     fs::write(pkg_dir.join("__init__.py"), init_root).unwrap();
     fs::write(sub_dir.join("__init__.py"), init_sub).unwrap();
 
@@ -150,10 +156,10 @@ fn setup_fake_node_package(pkg_name: &str) -> (TempDir, EnvVarGuard) {
     fs::create_dir_all(&pkg_dir).unwrap();
 
     // index.js re-exports from foo.js
-    let index_js = r#"
+    let index_js = r"
 export { foo } from './foo.js';
 export function direct() { return 42; }
-"#;
+";
     let foo_js = r#"
 export function foo() { return "hi"; }
 "#;
@@ -196,13 +202,12 @@ async fn rust_import_basic_and_reexport() -> Result<()> {
             results.iter().any(|r| {
                 r.get("resolved")
                     .and_then(|rs| rs.as_array())
-                    .map(|arr| {
+                    .is_some_and(|arr| {
                         arr.iter().any(|loc| {
                             loc.get("symbol").and_then(|s| s.as_str()) == Some("Thing")
                                 && loc.get("status").is_some()
                         })
                     })
-                    .unwrap_or(false)
             }),
             "Expected at least one resolved symbol 'Thing' via re-export"
         );
@@ -238,7 +243,7 @@ async fn python_import_from_root_and_submodule() -> Result<()> {
     assert_import_response_shape(&json);
     if !json
         .get("any_resolved")
-        .and_then(|b| b.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
         eprintln!(
@@ -249,10 +254,10 @@ async fn python_import_from_root_and_submodule() -> Result<()> {
     }
 
     // Batch resolution with code block
-    let code_block = r#"
+    let code_block = r"
 from mypkgpy import Greeter
 import mypkgpy.sub
-"#;
+";
 
     let params2 = ImportResolutionParams {
         language: "python".into(),
@@ -478,7 +483,7 @@ async fn python_malformed_from_statement() -> Result<()> {
     assert!(
         !json
             .get("any_resolved")
-            .and_then(|b| b.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
         "Malformed import should not resolve symbols"
     );

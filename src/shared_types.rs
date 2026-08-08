@@ -3,12 +3,12 @@
 //! Motivation:
 //! The project originally duplicated many structurally identical data
 //! structures across `doc_engine::types` and `index_core::types`, e.g.:
-//! - SourceLocation
-//! - ItemDoc
-//! - ImplItem / TraitImpl / TypeImpl
-//! - SymbolSearchResult
-//! - SearchIndexItem / SearchIndexData
-//! - SourceSnippet
+//! - `SourceLocation`
+//! - `ItemDoc`
+//! - `ImplItem` / `TraitImpl` / `TypeImpl`
+//! - `SymbolSearchResult`
+//! - `SearchIndexItem` / `SearchIndexData`
+//! - `SourceSnippet`
 //!
 //! This module introduces *canonical* representations intended to be the
 //! single source of truth. Other modules can (incrementally) migrate to
@@ -76,7 +76,7 @@ impl SourceLocation {
 }
 
 /// Documentation & analysis metadata for a single symbol / item.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ItemDoc {
     pub path: String,
     pub kind: String,
@@ -90,7 +90,7 @@ pub struct ItemDoc {
 }
 
 /// Individual member (method / assoc item) inside an implementation block.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ImplItem {
     pub name: String,
     pub kind: String,
@@ -100,7 +100,7 @@ pub struct ImplItem {
 }
 
 /// Trait implementation (impl <Trait> for <Type>).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TraitImpl {
     pub for_type: String,
     pub trait_path: String,
@@ -114,7 +114,7 @@ pub struct TraitImpl {
 }
 
 /// Implemented trait entry when listing traits *for* a type.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TypeImpl {
     pub trait_path: String,
     pub generics: Vec<String>,
@@ -127,7 +127,7 @@ pub struct TypeImpl {
 }
 
 /// Lightweight search index item (mirrors docs.rs structure).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SearchIndexItem {
     pub name: String,
     pub kind: String,
@@ -137,7 +137,7 @@ pub struct SearchIndexItem {
 }
 
 /// Crate‑scoped search index dataset (one version).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SearchIndexData {
     pub crate_name: String,
     pub version: String,
@@ -176,7 +176,7 @@ pub struct SemanticSearchResult {
 }
 
 /// Code snippet with context.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SourceSnippet {
     pub code: String,
     pub file: String,
@@ -200,14 +200,20 @@ pub type SharedResult<T> = Result<T, SharedTypeError>;
 /// Helper trait for fallible conversion into shared canonical types.
 ///
 /// Implementations can be added externally to avoid cyclic deps:
-/// e.g. impl TryIntoShared<shared_types::ItemDoc> for doc_engine::types::ItemDoc { ... }
+/// e.g. impl `TryIntoShared`<`shared_types::ItemDoc`> for `doc_engine::types::ItemDoc` { ... }
 pub trait TryIntoShared<T> {
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     fn try_into_shared(self) -> SharedResult<T>;
 }
 
 /// Helper trait for converting *from* shared canonical forms.
-/// (Symmetric with TryIntoShared for clearer intent.)
+/// (Symmetric with `TryIntoShared` for clearer intent.)
 pub trait TryFromShared<T> {
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     fn try_from_shared(value: T) -> SharedResult<Self>
     where
         Self: Sized;
@@ -240,14 +246,17 @@ impl_identity_shared!(
     SourceSnippet
 );
 
-/// Utility: map a collection with TryIntoShared.
+/// Utility: map a collection with `TryIntoShared`.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn map_vec_try_into<S, T, I>(iter: I) -> SharedResult<Vec<T>>
 where
     I: IntoIterator<Item = S>,
     S: TryIntoShared<T>,
 {
     iter.into_iter()
-        .map(|s| s.try_into_shared())
+        .map(TryIntoShared::try_into_shared)
         .collect::<SharedResult<Vec<T>>>()
 }
 
@@ -255,6 +264,6 @@ where
 /// Returns updated target reference.
 pub fn backfill_doc_summary(target: &mut SymbolSearchResult, fallback: &SymbolSearchResult) {
     if target.doc_summary.is_none() && fallback.doc_summary.is_some() {
-        target.doc_summary = fallback.doc_summary.clone();
+        target.doc_summary.clone_from(&fallback.doc_summary);
     }
 }

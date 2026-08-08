@@ -10,6 +10,9 @@ pub const MAX_PACKAGE_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) static CARGO_HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn validate_python_package_name(package_name: &str) -> Result<()> {
     validate_bounded_name(package_name, 214, |segment| {
         !segment.is_empty()
@@ -22,6 +25,9 @@ pub fn validate_python_package_name(package_name: &str) -> Result<()> {
     .context("Invalid Python package name")
 }
 
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn validate_node_package_name(package_name: &str) -> Result<()> {
     let name = package_name.trim();
     if name != package_name || name.is_empty() || name.len() > 214 || name.contains('\\') {
@@ -52,6 +58,9 @@ pub fn validate_node_package_name(package_name: &str) -> Result<()> {
     Ok(())
 }
 
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn validate_rust_crate_name(crate_name: &str) -> Result<()> {
     let name = crate_name.trim();
     if name != crate_name
@@ -68,6 +77,9 @@ pub fn validate_rust_crate_name(crate_name: &str) -> Result<()> {
     Ok(())
 }
 
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn validate_rust_version(version: &str) -> Result<Version> {
     let value = version.trim();
     if value.is_empty() || value.len() > 64 {
@@ -124,12 +136,16 @@ fn canonical_package_override(path: &Path) -> Result<PathBuf> {
 ///
 /// This is a convenience wrapper around `find_python_package_path_with_context`
 /// that uses the current directory as the context.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn find_python_package_path(package_name: &str) -> Result<PathBuf> {
     find_python_package_path_with_context(package_name, None)
 }
 
 /// Finds the installation path of a Python package using multiple strategies.
-/// The context_path parameter allows searching for packages relative to a specific directory.
+///
+/// The `context_path` parameter allows searching for packages relative to a specific directory.
 /// This works for `venv`, `conda`, `uv`, `poetry`, `pdm`, and other modern package managers.
 ///
 /// Resolution order:
@@ -138,6 +154,9 @@ pub fn find_python_package_path(package_name: &str) -> Result<PathBuf> {
 /// 3. `pip show` command (if pip is available)
 /// 4. `uv pip show` command (fallback for uv-managed environments)
 /// 5. Direct site-packages scanning (last resort fallback)
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn find_python_package_path_with_context(
     package_name: &str,
     context_path: Option<&Path>,
@@ -187,9 +206,8 @@ pub fn find_python_package_path_with_context(
     }
 
     Err(anyhow!(
-        "Could not find Python package '{}' using any available method. Tried: \
-         Python introspection, pip show, uv pip show, and site-packages scanning.",
-        package_name
+        "Could not find Python package '{package_name}' using any available method. Tried: \
+         Python introspection, pip show, uv pip show, and site-packages scanning."
     ))
 }
 
@@ -249,8 +267,7 @@ fn find_python_package_pure_rust(
     }
 
     Err(anyhow!(
-        "Python package '{}' not found in any known location",
-        package_name
+        "Python package '{package_name}' not found in any known location"
     ))
 }
 
@@ -403,8 +420,7 @@ fn package_path_from_show_output(output: &str, package_name: &str) -> Result<Pat
     }
 
     Err(anyhow!(
-        "Package '{}' was not found under the locations reported by package metadata",
-        package_name
+        "Package '{package_name}' was not found under the locations reported by package metadata"
     ))
 }
 
@@ -483,6 +499,9 @@ fn try_site_packages_scan(package_name: &str, context_path: Option<&Path>) -> Re
 }
 
 /// Finds the installation path of a Node.js package using `npm root`.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn find_node_package_path(package_name: &str, context_path: &Path) -> Result<PathBuf> {
     validate_node_package_name(package_name)?;
 
@@ -530,6 +549,9 @@ pub fn find_node_package_path(package_name: &str, context_path: &Path) -> Result
 ///
 /// Package paths are exposed through the MCP API, so reject absolute paths,
 /// parent traversal, and symlink escapes before any source file is opened.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn resolve_package_file(package_root: &Path, relative_path: &str) -> Result<PathBuf> {
     if relative_path.trim().is_empty() || relative_path.len() > 1024 {
         return Err(anyhow!("Package-relative file path is empty or too long"));
@@ -573,6 +595,9 @@ pub fn resolve_package_file(package_root: &Path, relative_path: &str) -> Result<
     Ok(canonical_file)
 }
 
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn ensure_source_file_size(file_path: &Path) -> Result<()> {
     let metadata = std::fs::metadata(file_path)
         .with_context(|| format!("Failed to inspect source file '{}'", file_path.display()))?;
@@ -588,12 +613,16 @@ pub fn ensure_source_file_size(file_path: &Path) -> Result<()> {
 ///
 /// This searches the local cargo registry for crates and also handles
 /// standard library crates that are shipped with the Rust toolchain.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> {
+    const STD_CRATES: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
+
     validate_rust_crate_name(crate_name)?;
     let version = validate_rust_version(version)?.to_string();
 
     // First handle standard library crates which live in the Rust sysroot
-    const STD_CRATES: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
     if STD_CRATES.contains(&crate_name) {
         let output = Command::new("rustc")
             .arg("--print")
@@ -638,9 +667,7 @@ pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> 
     }
 
     Err(anyhow!(
-        "Crate '{}'@'{}' not found in local cargo registry",
-        crate_name,
-        version
+        "Crate '{crate_name}'@'{version}' not found in local cargo registry"
     ))
 }
 
@@ -650,6 +677,9 @@ pub fn find_rust_crate_path(crate_name: &str, version: &str) -> Result<PathBuf> 
 /// - Ok(Some(version)) if one or more versions are present (the highest semver chosen)
 /// - Ok(None) if the crate is not present locally
 /// - Err(_) if the cargo registry cannot be read
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn find_latest_rust_crate_version(crate_name: &str) -> Result<Option<String>> {
     validate_rust_crate_name(crate_name)?;
     // Determine cargo home directory
@@ -693,11 +723,16 @@ pub fn find_latest_rust_crate_version(crate_name: &str) -> Result<Option<String>
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
     #[cfg(feature = "integration-tests")]
     use std::path::Path;
 
-    /// Helper guard to temporarily set CARGO_HOME for tests
+    /// Helper guard to temporarily set `CARGO_HOME` for tests
     #[cfg(feature = "integration-tests")]
     struct CargoHomeGuard(Option<String>);
 

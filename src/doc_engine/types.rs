@@ -498,7 +498,7 @@ pub struct ImportResolutionResult {
     pub diagnostics: Vec<String>,
 }
 
-/// Parameters for a future public API method (DocEngine / MCP tool) to resolve imports.
+/// Parameters for a future public API method (`DocEngine` / MCP tool) to resolve imports.
 /// This is added as a shared type so the server and client can agree on schema.
 ///
 /// Expected usage:

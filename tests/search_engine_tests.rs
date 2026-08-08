@@ -1,8 +1,14 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "integration tests intentionally fail fast on setup and assertion failures"
+)]
+
 //! External tests for the search engine and query builder functionality.
 //!
 //! These replace the former inline #[cfg(test)] module inside `index_core::search`.
 //! They validate:
-//!   - QueryBuilder string assembly
+//!   - `QueryBuilder` string assembly
 //!   - Default configuration invariants
 //!   - Basic / fuzzy / exact search placeholder behaviors
 //!   - Suggestions logic

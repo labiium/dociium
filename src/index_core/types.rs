@@ -158,6 +158,10 @@ pub enum IndexError {
 pub type IndexResult<T> = Result<T, IndexError>;
 
 /// Search options
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serialized search options preserve independent public flags"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub kinds: Option<Vec<String>>,
@@ -249,12 +253,14 @@ pub enum BuildPhase {
 }
 
 impl BuildPhase {
-    pub fn is_complete(&self) -> bool {
-        matches!(self, BuildPhase::Complete)
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
     }
 
-    pub fn is_failed(&self) -> bool {
-        matches!(self, BuildPhase::Failed(_))
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
     }
 }
 

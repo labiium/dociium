@@ -12,6 +12,10 @@ use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
 /// Information about a single method in a class.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "serialized method metadata preserves independent Python modifiers"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MethodInfo {
     pub name: String,
@@ -58,6 +62,9 @@ pub struct SearchResult {
 }
 
 /// Extract all methods from a class using tree-sitter.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn extract_class_methods(
     source_code: &str,
     class_name: &str,
@@ -73,7 +80,7 @@ pub fn extract_class_methods(
         .context("Failed to parse Python source")?;
 
     let class_node = find_class_node(tree.root_node(), class_name, source_code.as_bytes())
-        .context(format!("Class '{}' not found", class_name))?;
+        .context(format!("Class '{class_name}' not found"))?;
 
     let mut methods = Vec::new();
 
@@ -107,6 +114,9 @@ pub fn extract_class_methods(
 }
 
 /// Extract complete class information including all methods.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassInfo> {
     let mut parser = Parser::new();
     parser
@@ -118,7 +128,7 @@ pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassIn
         .context("Failed to parse Python source")?;
 
     let class_node = find_class_node(tree.root_node(), class_name, source_code.as_bytes())
-        .context(format!("Class '{}' not found", class_name))?;
+        .context(format!("Class '{class_name}' not found"))?;
 
     let docstring = extract_first_docstring(class_node, source_code.as_bytes());
 
@@ -142,12 +152,15 @@ pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassIn
         docstring,
         methods,
         base_classes,
-        line_start: class_node.start_position().row + 1,
-        line_end: class_node.end_position().row + 1,
+        line_start: class_node.start_position().row.saturating_add(1),
+        line_end: class_node.end_position().row.saturating_add(1),
     })
 }
 
 /// Extract a specific method from a class.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn extract_specific_method(
     source_code: &str,
     class_name: &str,
@@ -159,12 +172,14 @@ pub fn extract_specific_method(
         .into_iter()
         .find(|m| m.name == method_name)
         .context(format!(
-            "Method '{}' not found in class '{}'",
-            method_name, class_name
+            "Method '{method_name}' not found in class '{class_name}'"
         ))
 }
 
 /// Search across an entire Python package.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
 pub fn search_package(
     package_path: &Path,
     pattern: &str,
@@ -181,7 +196,7 @@ pub fn search_package(
     for entry in WalkDir::new(&canonical_root)
         .follow_links(false)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("py"))
     {
         let canonical_file = std::fs::canonicalize(entry.path())?;
@@ -201,7 +216,7 @@ pub fn search_package(
     // Process files in parallel
     let file_results: Vec<Vec<SearchResult>> = py_files
         .par_iter()
-        .filter_map(|file| search_file(file, &regex, &search_mode).ok())
+        .filter_map(|file| search_file(file, &regex, search_mode).ok())
         .collect();
 
     // Flatten and limit results
@@ -273,8 +288,8 @@ fn extract_method_info(
         name,
         signature,
         docstring,
-        line_start: method_node.start_position().row + 1,
-        line_end: method_node.end_position().row + 1,
+        line_start: method_node.start_position().row.saturating_add(1),
+        line_end: method_node.end_position().row.saturating_add(1),
         is_staticmethod: false,
         is_classmethod: false,
         is_property: false,
@@ -377,13 +392,13 @@ fn build_signature(func_node: Node, source: &[u8]) -> Option<String> {
         .map(|s| format!(" -> {}", s.trim_start_matches("->")))
         .unwrap_or_default();
 
-    Some(format!("{}{}{}", name, params, return_type))
+    Some(format!("{name}{params}{return_type}"))
 }
 
 fn search_file(
     file_path: &Path,
     pattern: &Regex,
-    search_mode: &SearchMode,
+    search_mode: SearchMode,
 ) -> Result<Vec<SearchResult>> {
     crate::doc_engine::finder::ensure_source_file_size(file_path)?;
     let source_code = std::fs::read_to_string(file_path)?;
@@ -414,7 +429,7 @@ fn search_node(
     node: Node,
     source: &[u8],
     pattern: &Regex,
-    search_mode: &SearchMode,
+    search_mode: SearchMode,
     file_path: &Path,
     current_class: Option<&str>,
     results: &mut Vec<SearchResult>,
@@ -435,7 +450,7 @@ fn search_node(
                             class_name: None,
                             signature: None,
                             docstring,
-                            line_number: node.start_position().row + 1,
+                            line_number: node.start_position().row.saturating_add(1),
                         });
                     }
 
@@ -468,27 +483,13 @@ fn search_node(
                     if let Ok(func_name) = name_node.utf8_text(source) {
                         let should_include = match search_mode {
                             SearchMode::Name => pattern.is_match(func_name),
-                            SearchMode::Signature => {
-                                if let Some(sig) = build_signature(func_node, source) {
-                                    pattern.is_match(&sig)
-                                } else {
-                                    false
-                                }
-                            }
-                            SearchMode::Docstring => {
-                                if let Some(doc) = extract_first_docstring(func_node, source) {
-                                    pattern.is_match(&doc)
-                                } else {
-                                    false
-                                }
-                            }
-                            SearchMode::FullText => {
-                                if let Ok(full_text) = func_node.utf8_text(source) {
-                                    pattern.is_match(full_text)
-                                } else {
-                                    false
-                                }
-                            }
+                            SearchMode::Signature => build_signature(func_node, source)
+                                .is_some_and(|signature| pattern.is_match(&signature)),
+                            SearchMode::Docstring => extract_first_docstring(func_node, source)
+                                .is_some_and(|docstring| pattern.is_match(&docstring)),
+                            SearchMode::FullText => func_node
+                                .utf8_text(source)
+                                .is_ok_and(|full_text| pattern.is_match(full_text)),
                         };
 
                         if should_include {
@@ -504,10 +505,10 @@ fn search_node(
                                 }
                                 .to_string(),
                                 item_name: func_name.to_string(),
-                                class_name: current_class.map(|s| s.to_string()),
+                                class_name: current_class.map(std::string::ToString::to_string),
                                 signature,
                                 docstring,
-                                line_number: func_node.start_position().row + 1,
+                                line_number: func_node.start_position().row.saturating_add(1),
                             });
                         }
                     }
@@ -536,6 +537,11 @@ fn search_node(
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
     #[test]
@@ -613,7 +619,7 @@ class Child(Parent):
 
     #[test]
     fn test_search_by_name() {
-        let source = r#"
+        let source = r"
 def find_user(user_id):
     pass
 
@@ -622,7 +628,7 @@ def find_product(product_id):
 
 def delete_user(user_id):
     pass
-"#;
+";
 
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_file = temp_dir.path().join("test_search.py");

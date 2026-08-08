@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use tracing::{debug, info};
 
-use crate::index_core::types::*;
+use crate::index_core::types::{ImplItem, SourceLocation, TraitImpl, TypeImpl};
 
 /// Search index data from docs.rs
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +79,7 @@ struct TypeData {
 
 impl TraitImplIndex {
     /// Create a new trait implementation index
+    #[must_use]
     pub fn new() -> Self {
         Self {
             trait_to_impls: FnvHashMap::default(),
@@ -90,6 +91,9 @@ impl TraitImplIndex {
     }
 
     /// Build the index from search index data
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn from_search_index(search_data: &SearchIndexData) -> Result<Self> {
         let mut index = Self::new();
         index.build_from_search_index(search_data)?;
@@ -155,6 +159,10 @@ impl TraitImplIndex {
     }
 
     /// Build lookup maps from search index data (limited functionality)
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "keeps the existing fallible index-construction boundary stable"
+    )]
     fn build_lookup_maps_from_search_data(&mut self, _search_data: &SearchIndexData) -> Result<()> {
         debug!("Building trait implementation lookup maps from search data");
 
@@ -172,7 +180,7 @@ impl TraitImplIndex {
                         where_clause: impl_data.where_clause.clone(),
                         source_span: impl_data.source_location.clone(),
                         impl_id: impl_data.id.clone(),
-                        items: self.build_impl_items_from_search(&impl_data.items),
+                        items: Self::build_impl_items_from_search(&impl_data.items),
                         is_blanket: impl_data.is_blanket,
                         is_synthetic: impl_data.is_synthetic,
                     };
@@ -195,6 +203,9 @@ impl TraitImplIndex {
     }
 
     /// Get all implementations of a trait
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn get_trait_impls(&self, trait_path: &str) -> Result<Vec<TraitImpl>> {
         Ok(self
             .trait_to_impls
@@ -204,6 +215,9 @@ impl TraitImplIndex {
     }
 
     /// Get all trait implementations for a type
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn get_type_impls(&self, type_path: &str) -> Result<Vec<TypeImpl>> {
         Ok(self
             .type_to_impls
@@ -213,16 +227,19 @@ impl TraitImplIndex {
     }
 
     /// Get all available traits
+    #[must_use]
     pub fn get_all_traits(&self) -> Vec<String> {
         self.trait_to_impls.keys().cloned().collect()
     }
 
     /// Get all types with implementations
+    #[must_use]
     pub fn get_all_types_with_impls(&self) -> Vec<String> {
         self.type_to_impls.keys().cloned().collect()
     }
 
     /// Search for traits by name pattern
+    #[must_use]
     pub fn search_traits(&self, pattern: &str) -> Vec<String> {
         let pattern_lower = pattern.to_lowercase();
         self.trait_to_impls
@@ -233,6 +250,7 @@ impl TraitImplIndex {
     }
 
     /// Search for types by name pattern
+    #[must_use]
     pub fn search_types(&self, pattern: &str) -> Vec<String> {
         let pattern_lower = pattern.to_lowercase();
         self.type_to_impls
@@ -243,6 +261,7 @@ impl TraitImplIndex {
     }
 
     /// Get statistics about the index
+    #[must_use]
     pub fn get_stats(&self) -> TraitImplStats {
         TraitImplStats {
             total_traits: self.traits.len(),
@@ -266,7 +285,7 @@ impl TraitImplIndex {
     // Helper methods for search index data
 
     /// Build implementation items from search index (simplified)
-    fn build_impl_items_from_search(&self, item_paths: &[String]) -> Vec<ImplItem> {
+    fn build_impl_items_from_search(item_paths: &[String]) -> Vec<ImplItem> {
         item_paths
             .iter()
             .enumerate()
@@ -305,6 +324,12 @@ pub struct TraitImplStats {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
     #[test]
@@ -346,14 +371,12 @@ mod tests {
 
     #[test]
     fn test_build_impl_items_from_search() {
-        let index = TraitImplIndex::new();
-
         let item_paths = vec![
             "test_crate::MyStruct::method1".to_string(),
             "test_crate::MyStruct::method2".to_string(),
         ];
 
-        let impl_items = index.build_impl_items_from_search(&item_paths);
+        let impl_items = TraitImplIndex::build_impl_items_from_search(&item_paths);
         assert_eq!(impl_items.len(), 2);
         assert_eq!(impl_items[0].name, "method1");
         assert_eq!(impl_items[1].name, "method2");

@@ -1,10 +1,16 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "cache integration tests intentionally fail fast on setup and assertions"
+)]
+
 use dociium::doc_engine::cache::Cache;
 use dociium::doc_engine::types::{
     CacheConfig, ItemDoc, SearchIndexData, SearchIndexItem, SourceSnippet,
 };
 use tempfile::tempdir;
 
-/// Helper to build a basic ItemDoc for tests
+/// Helper to build a basic `ItemDoc` for tests
 fn sample_item_doc() -> ItemDoc {
     ItemDoc {
         path: "test::function".to_string(),
@@ -215,8 +221,8 @@ fn test_compression_roundtrip() {
     let cache = Cache::new(temp_dir.path()).unwrap();
 
     let test_data = b"Hello, world!".repeat(1000);
-    let compressed = cache._compress_data(&test_data).unwrap();
-    let decompressed = cache._decompress_data(&compressed).unwrap();
+    let compressed = cache.compress_data(&test_data).unwrap();
+    let decompressed = cache.decompress_data(&compressed).unwrap();
 
     assert_eq!(test_data, decompressed);
     assert!(compressed.len() < test_data.len());

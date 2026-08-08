@@ -21,6 +21,17 @@ use crate::shared_types::SemanticSearchResult;
 
 const MAX_SNIPPET_LINES: usize = 6;
 const MAX_DOC_PREVIEW_CHARS: usize = 200;
+const MAX_INDEX_FILES: usize = 10_000;
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "TF-IDF weights are intentionally approximate f32 values"
+)]
+const fn approximate_count(value: usize) -> f32 {
+    value as f32
+}
 
 /// Semantic index for a Python package.
 #[derive(Debug)]
@@ -54,12 +65,12 @@ struct SemanticVector {
 }
 
 impl SemanticVector {
-    fn new(weights: HashMap<String, f32>) -> Self {
+    const fn new(weights: HashMap<String, f32>) -> Self {
         Self { weights, norm: 1.0 }
     }
 
     fn apply_idf(&mut self, idf: &HashMap<String, f32>) {
-        for (token, weight) in self.weights.iter_mut() {
+        for (token, weight) in &mut self.weights {
             let idf_weight = idf.get(token).copied().unwrap_or(1.0);
             *weight *= idf_weight;
         }
@@ -74,14 +85,14 @@ impl SemanticVector {
 
 impl PythonSemanticIndex {
     /// Build a semantic index for the given package root.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn build(package_name: &str, package_root: &Path) -> Result<Self> {
         let mut parser = Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .context("Unable to load tree-sitter grammar for Python")?;
-
-        const MAX_INDEX_FILES: usize = 10_000;
-        const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
         let canonical_root = fs::canonicalize(package_root).with_context(|| {
             format!(
@@ -96,7 +107,7 @@ impl PythonSemanticIndex {
         for entry in WalkDir::new(&canonical_root)
             .follow_links(false)
             .into_iter()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
         {
             if !entry.file_type().is_file() {
                 continue;
@@ -123,7 +134,7 @@ impl PythonSemanticIndex {
                     entry.path().display()
                 ));
             }
-            indexed_files += 1;
+            indexed_files = indexed_files.saturating_add(1);
             indexed_bytes = indexed_bytes.saturating_add(metadata.len());
             if indexed_files > MAX_INDEX_FILES || indexed_bytes > MAX_INDEX_BYTES {
                 return Err(anyhow!(
@@ -155,8 +166,7 @@ impl PythonSemanticIndex {
 
         if entries.is_empty() {
             return Err(anyhow!(
-                "No Python symbols discovered for package '{}'",
-                package_name
+                "No Python symbols discovered for package '{package_name}'"
             ));
         }
 
@@ -165,19 +175,20 @@ impl PythonSemanticIndex {
             let mut seen = HashSet::new();
             for token in entry.vector.weights.keys() {
                 if seen.insert(token.as_str()) {
-                    *document_frequency.entry(token.clone()).or_insert(0) += 1;
+                    let frequency = document_frequency.entry(token.clone()).or_insert(0);
+                    *frequency = frequency.saturating_add(1);
                 }
             }
         }
 
-        let doc_count = entries.len() as f32;
+        let doc_count = approximate_count(entries.len());
         let mut idf = HashMap::with_capacity(document_frequency.len());
         for (token, df) in document_frequency {
-            let weight = ((doc_count + 1.0) / (df as f32 + 1.0)).ln() + 1.0;
+            let weight = ((doc_count + 1.0) / (approximate_count(df) + 1.0)).ln() + 1.0;
             idf.insert(token, weight);
         }
 
-        for entry in entries.iter_mut() {
+        for entry in &mut entries {
             entry.vector.apply_idf(&idf);
         }
 
@@ -190,13 +201,14 @@ impl PythonSemanticIndex {
     }
 
     /// Execute a semantic search query, returning ranked results.
+    #[must_use]
     pub fn search(&self, query: &str, limit: usize) -> Vec<SemanticSearchResult> {
         if query.trim().is_empty() || limit == 0 {
             return Vec::new();
         }
 
         let mut query_vector = build_text_vector(query, 1.0, 1.0);
-        for (token, weight) in query_vector.iter_mut() {
+        for (token, weight) in &mut query_vector {
             let idf_weight = self.idf.get(token).copied().unwrap_or(1.0);
             *weight *= idf_weight;
         }
@@ -261,6 +273,7 @@ impl PythonSemanticIndex {
     }
 
     /// Return the on-disk root used for indexing.
+    #[must_use]
     pub fn package_root(&self) -> &Path {
         &self.package_root
     }
@@ -278,6 +291,10 @@ fn extract_entries(
     let module_path = module_path(package_name, package_root, file_path)?;
     let result_file = result_file_path(package_root, file_path)?;
 
+    #[expect(
+        clippy::items_after_statements,
+        reason = "the recursive visitor is intentionally scoped to index extraction"
+    )]
     fn visit(
         node: Node,
         source: &str,
@@ -340,7 +357,7 @@ fn build_entry(
         .map(|d| trim_preview(d, MAX_DOC_PREVIEW_CHARS));
 
     let start_row = node.start_position().row;
-    let line = (start_row + 1) as u32;
+    let line = u32::try_from(start_row.saturating_add(1)).unwrap_or(u32::MAX);
     let signature = lines
         .get(start_row)
         .map(|l| l.trim().to_string())
@@ -360,7 +377,7 @@ fn build_entry(
     // Capture context of enclosing module path as phrase.
     accumulate_text_tokens(&mut vector, &module_path.replace('.', " "), 0.4);
 
-    let qualified_path = format!("{}.{}", module_path, name);
+    let qualified_path = format!("{module_path}.{name}");
 
     Ok(Some(PythonSemanticEntry {
         name_lower: name.to_lowercase(),
@@ -405,7 +422,9 @@ fn clean_docstring(raw: &str) -> String {
         return String::new();
     }
     if lines.len() == 1 {
-        return lines[0].trim().to_string();
+        return lines
+            .first()
+            .map_or_else(String::new, |line| line.trim().to_string());
     }
 
     let mut min_indent: Option<usize> = None;
@@ -419,7 +438,11 @@ fn clean_docstring(raw: &str) -> String {
     let indent = min_indent.unwrap_or(0);
 
     let mut result = Vec::with_capacity(lines.len());
-    result.push(lines[0].trim().to_string());
+    result.push(
+        lines
+            .first()
+            .map_or_else(String::new, |line| line.trim().to_string()),
+    );
     for line in lines.iter().skip(1) {
         result.push(trim_leading_chars(line, indent).trim_end().to_string());
     }
@@ -427,11 +450,13 @@ fn clean_docstring(raw: &str) -> String {
 }
 
 fn strip_delimited(trimmed: &str) -> Option<&str> {
-    const DELIMS: [(&str, usize); 4] = [("\"\"\"", 3), ("'''", 3), ("\"", 1), ("'", 1)];
-    for (delim, count) in DELIMS {
-        if trimmed.starts_with(delim) && trimmed.ends_with(delim) && trimmed.len() >= count * 2 {
-            let end = trimmed.len() - count;
-            return Some(&trimmed[count..end]);
+    const DELIMS: [&str; 4] = ["\"\"\"", "'''", "\"", "'"];
+    for delim in DELIMS {
+        if let Some(inner) = trimmed
+            .strip_prefix(delim)
+            .and_then(|value| value.strip_suffix(delim))
+        {
+            return Some(inner);
         }
     }
     None
@@ -442,8 +467,9 @@ fn snippet_for_node(node: &Node, lines: &[&str], start_row: usize) -> Option<Str
         return None;
     }
     let end_row = node.end_position().row;
-    let end = end_row.min(start_row + MAX_SNIPPET_LINES);
-    let snippet = lines[start_row..=end.min(lines.len() - 1)]
+    let end = end_row.min(start_row.saturating_add(MAX_SNIPPET_LINES));
+    let snippet = lines
+        .get(start_row..=end.min(lines.len().saturating_sub(1)))?
         .iter()
         .map(|line| line.trim_end())
         .collect::<Vec<_>>()
@@ -465,7 +491,7 @@ fn trim_leading_chars(value: &str, count: usize) -> &str {
         return value;
     }
     match value.char_indices().nth(count) {
-        Some((byte_index, _)) => &value[byte_index..],
+        Some((byte_index, _)) => value.get(byte_index..).unwrap_or_default(),
         None => "",
     }
 }
@@ -503,8 +529,8 @@ fn module_path(package_name: &str, package_root: &Path, file: &Path) -> Result<S
         }
     }
     if let Some(last) = components.last_mut() {
-        if last.ends_with(".py") {
-            let _ = last.split_off(last.len() - 3);
+        if let Some(module) = Path::new(last).file_stem().and_then(|stem| stem.to_str()) {
+            *last = module.to_string();
         }
     }
     let suffix = components
@@ -524,7 +550,7 @@ fn accumulate_identifier_tokens(target: &mut HashMap<String, f32>, ident: &str, 
         return;
     }
     let lower = ident.to_lowercase();
-    *target.entry(lower.clone()).or_insert(0.0) += weight;
+    *target.entry(lower).or_insert(0.0) += weight;
 
     for token in split_identifier(ident) {
         *target.entry(token).or_insert(0.0) += weight * 0.8;
@@ -552,8 +578,10 @@ fn build_text_vector(text: &str, main_weight: f32, phrase_bonus: f32) -> HashMap
     }
     for window in tokens.windows(2) {
         if window.iter().all(|tok| !is_stop_word(tok)) {
-            let phrase = format!("{} {}", window[0], window[1]);
-            *vector.entry(phrase).or_insert(0.0) += phrase_bonus;
+            if let [first, second] = window {
+                let phrase = format!("{first} {second}");
+                *vector.entry(phrase).or_insert(0.0) += phrase_bonus;
+            }
         }
     }
     vector
@@ -585,7 +613,7 @@ fn split_identifier(ident: &str) -> Vec<String> {
 fn split_freeform(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(|token| token.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
@@ -628,6 +656,13 @@ fn is_stop_word(token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;

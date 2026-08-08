@@ -34,19 +34,29 @@ pub mod python_semantic;
 pub mod scraper;
 pub mod types;
 
-use crate::doc_engine::types::*;
+use crate::doc_engine::types::{
+    CacheOperationResult, CacheStatistics, CrateInfo, CrateSearchResult, ImplItem, ItemDoc,
+    SearchIndexData, SearchIndexItem, SourceLocation, SourceSnippet, SymbolSearchResult, TraitImpl,
+    TypeImpl,
+};
 use crate::shared_types::SemanticSearchResult;
 
-/// Helper function to convert between source location types
-fn convert_source_location(
-    sl: Option<crate::index_core::types::SourceLocation>,
-) -> Option<SourceLocation> {
-    sl.map(|s| SourceLocation {
-        file: s.file,
-        line: s.line,
-        column: s.column,
-        end_line: s.end_line,
-        end_column: s.end_column,
+impl From<crate::index_core::types::SourceLocation> for SourceLocation {
+    fn from(location: crate::index_core::types::SourceLocation) -> Self {
+        Self {
+            file: location.file,
+            line: location.line,
+            column: location.column,
+            end_line: location.end_line,
+            end_column: location.end_column,
+        }
+    }
+}
+
+fn one_based_line(content: &str, byte_offset: usize) -> u32 {
+    content.get(..byte_offset).map_or(1, |prefix| {
+        let preceding_newlines = prefix.bytes().filter(|byte| *byte == b'\n').count();
+        u32::try_from(preceding_newlines.saturating_add(1)).unwrap_or(u32::MAX)
     })
 }
 
@@ -73,11 +83,17 @@ pub struct DocEngine {
 
 impl DocEngine {
     /// Create a new documentation engine
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn new(cache_dir: impl AsRef<Path>) -> Result<Self> {
         Self::new_with_options(cache_dir, DocEngineOptions::default()).await
     }
 
     /// Create a new documentation engine with explicit options.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn new_with_options(
         cache_dir: impl AsRef<Path>,
         options: DocEngineOptions,
@@ -87,12 +103,15 @@ impl DocEngine {
             .await
             .context("Failed to create cache directory")?;
 
-        let fetcher = Arc::new(fetcher::Fetcher::new());
+        let fetcher = Arc::new(fetcher::Fetcher::new()?);
         let cache = Arc::new(cache::Cache::new(cache_dir)?);
         let index = Arc::new(IndexCore::new(cache_dir.join("index"))?);
-        let memory_cache = Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(100).unwrap())));
-        let python_semantic_cache =
-            Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())));
+        let memory_cache = Arc::new(Mutex::new(LruCache::new(
+            NonZeroUsize::new(100).unwrap_or(NonZeroUsize::MIN),
+        )));
+        let python_semantic_cache = Arc::new(Mutex::new(LruCache::new(
+            NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
+        )));
         let python_processor = Arc::new(processors::python::PythonProcessor);
         let node_processor = Arc::new(processors::node::NodeProcessor);
         let rust_processor = Arc::new(processors::rust::RustProcessor);
@@ -130,17 +149,24 @@ impl DocEngine {
     }
 
     pub(crate) fn resolve_context_dir(&self, context_path: Option<&str>) -> PathBuf {
-        context_path
-            .map(|p| self.normalize_context_path(p))
-            .unwrap_or_else(|| self.default_context_dir())
+        context_path.map_or_else(
+            || self.default_context_dir(),
+            |p| self.normalize_context_path(p),
+        )
     }
 
     /// Search for crates on crates.io
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_crates(&self, query: &str, limit: u32) -> Result<Vec<CrateSearchResult>> {
         self.fetcher.search_crates(query, limit).await
     }
 
     /// Get detailed information about a crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn crate_info(&self, name: &str) -> Result<CrateInfo> {
         self.fetcher.crate_info(name).await
     }
@@ -177,6 +203,9 @@ impl DocEngine {
     }
 
     /// Get documentation for a specific item
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_item_doc(
         &self,
         crate_name: &str,
@@ -257,7 +286,7 @@ impl DocEngine {
         let scraped = docs
             .get_item_doc(path)
             .await
-            .with_context(|| format!("docs.rs scrape failed for {}::{}", crate_name, path))?;
+            .with_context(|| format!("docs.rs scrape failed for {crate_name}::{path}"))?;
 
         info!(
             "Fallback docs.rs scrape succeeded for {}::{} in {:?}",
@@ -274,6 +303,9 @@ impl DocEngine {
     }
 
     /// List all implementations of a trait
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_trait_impls(
         &self,
         crate_name: &str,
@@ -285,6 +317,9 @@ impl DocEngine {
     }
 
     /// List all trait implementations for a type
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_impls_for_type(
         &self,
         crate_name: &str,
@@ -296,6 +331,9 @@ impl DocEngine {
     }
 
     /// Get source code snippet for an item
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn source_snippet(
         &self,
         crate_name: &str,
@@ -362,6 +400,9 @@ impl DocEngine {
     }
 
     /// Search for symbols within a crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_symbols(
         &self,
         crate_name: &str,
@@ -375,6 +416,9 @@ impl DocEngine {
     }
 
     /// Perform semantic search within a local package (currently Python support).
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn semantic_search(
         &self,
         language: &str,
@@ -389,8 +433,7 @@ impl DocEngine {
                     .await
             }
             _ => Err(anyhow::anyhow!(
-                "Semantic search is not implemented for language '{}'",
-                language
+                "Semantic search is not implemented for language '{language}'"
             )),
         }
     }
@@ -406,9 +449,10 @@ impl DocEngine {
             return Ok(Vec::new());
         }
 
-        let context_dir = context_path
-            .map(|p| self.resolve_context_dir(Some(p)))
-            .unwrap_or_else(|| self.default_context_dir());
+        let context_dir = context_path.map_or_else(
+            || self.default_context_dir(),
+            |p| self.resolve_context_dir(Some(p)),
+        );
 
         let package_root =
             if let Some(path) = Self::find_local_python_package(&context_dir, package_name) {
@@ -512,6 +556,13 @@ impl DocEngine {
     /// - Rust: scans encountered module files for `pub use ...` lines and recursively resolves.
     /// - Python: follows `from .sub import Name` style within same package plus `__all__` lists.
     /// - Node: processes `export {X} from "./file"` and `export * from "./file"`.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(
+        clippy::unused_async,
+        reason = "keeps import resolution compatible with async callers"
+    )]
     pub async fn resolve_imports(
         &self,
         params: &crate::doc_engine::types::ImportResolutionParams,
@@ -526,6 +577,11 @@ impl DocEngine {
         self.resolve_imports_sync_with_cancel(params, None)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        reason = "multi-language import resolution is one bounded orchestration boundary"
+    )]
     pub(crate) fn resolve_imports_sync_with_cancel(
         &self,
         params: &crate::doc_engine::types::ImportResolutionParams,
@@ -539,7 +595,9 @@ impl DocEngine {
         use std::collections::{HashMap, HashSet, VecDeque};
         use std::time::{Duration, Instant};
 
-        let deadline = Instant::now() + Duration::from_secs(25);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(25))
+            .ok_or_else(|| anyhow::anyhow!("Import deadline overflow"))?;
         let check_budget = || -> Result<()> {
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 anyhow::bail!("Import resolution was cancelled");
@@ -558,7 +616,7 @@ impl DocEngine {
             .import_line
             .as_deref()
             .or(params.code_block.as_deref())
-            .expect("exactly one import input was validated");
+            .ok_or_else(|| anyhow::anyhow!("Exactly one import input must be provided"))?;
         if input.len() > MAX_IMPORT_INPUT_BYTES {
             anyhow::bail!(
                 "Import input exceeds the {} KiB limit",
@@ -649,14 +707,19 @@ impl DocEngine {
             ) -> Option<ImportResolutionResult> {
                 let key = Self::norm_key(lang, pkg, context, line);
                 if let Some(&idx) = self.map.get(&key) {
-                    if Instant::now().duration_since(self.entries[idx].inserted) > self.ttl {
+                    let Some(entry) = self.entries.get(idx) else {
+                        self.map.remove(&key);
+                        return None;
+                    };
+                    if Instant::now().duration_since(entry.inserted) > self.ttl {
                         self.remove(&key);
                         return None;
                     }
+                    let result = entry.result.clone();
                     // promote
                     self.order.retain(|k| k != &key);
                     self.order.push_back(key);
-                    return Some(self.entries[idx].result.clone());
+                    return Some(result);
                 }
                 None
             }
@@ -671,11 +734,14 @@ impl DocEngine {
             ) {
                 let key = Self::norm_key(lang, pkg, context, line);
                 if let Some(&idx) = self.map.get(&key) {
-                    self.entries[idx].result = result;
-                    self.entries[idx].inserted = Instant::now();
-                    self.order.retain(|k| k != &key);
-                    self.order.push_back(key);
-                    return;
+                    if let Some(entry) = self.entries.get_mut(idx) {
+                        entry.result = result;
+                        entry.inserted = Instant::now();
+                        self.order.retain(|k| k != &key);
+                        self.order.push_back(key);
+                        return;
+                    }
+                    self.map.remove(&key);
                 }
                 if self.entries.len() >= self.capacity {
                     if let Some(old_key) = self.order.pop_front() {
@@ -689,20 +755,22 @@ impl DocEngine {
                 };
                 self.entries.push(entry);
                 self.order.push_back(key.clone());
-                self.map.insert(key, self.entries.len() - 1);
+                if let Some(index) = self.entries.len().checked_sub(1) {
+                    self.map.insert(key, index);
+                }
             }
 
             fn remove(&mut self, key: &str) {
                 if let Some(idx) = self.map.remove(key) {
                     self.order.retain(|k| k != key);
-                    let last = self.entries.len() - 1;
-                    self.entries.swap(idx, last);
-                    let popped = self.entries.pop();
-                    if idx < self.entries.len() {
-                        let moved_key = self.entries[idx].key.clone();
+                    if idx >= self.entries.len() {
+                        return;
+                    }
+                    self.entries.swap_remove(idx);
+                    if let Some(entry) = self.entries.get(idx) {
+                        let moved_key = entry.key.clone();
                         self.map.insert(moved_key, idx);
                     }
-                    drop(popped);
                 }
             }
         }
@@ -786,12 +854,11 @@ impl DocEngine {
 
                 for raw in import_lines {
                     check_budget()?;
-                    if let Some(cached) = cache_mutex.lock().unwrap().get(
-                        "rust",
-                        &params.package,
-                        &rust_cache_scope,
-                        &raw,
-                    ) {
+                    let cached = cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get("rust", &params.package, &rust_cache_scope, &raw);
+                    if let Some(cached) = cached {
                         reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
@@ -813,13 +880,16 @@ impl DocEngine {
                         resolution
                             .diagnostics
                             .push("Not a Rust use statement".to_string());
-                        cache_mutex.lock().unwrap().insert(
-                            "rust",
-                            &params.package,
-                            &rust_cache_scope,
-                            &raw,
-                            resolution.clone(),
-                        );
+                        cache_mutex
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                "rust",
+                                &params.package,
+                                &rust_cache_scope,
+                                &raw,
+                                resolution.clone(),
+                            );
                         results.push(resolution);
                         continue;
                     }
@@ -830,13 +900,21 @@ impl DocEngine {
                     let mut items: Vec<(Vec<String>, String)> = Vec::new();
                     if let Some(open) = body_no_alias.find('{') {
                         if let Some(close) = body_no_alias.rfind('}') {
-                            let base = body_no_alias[..open].trim().trim_end_matches("::");
+                            let base = body_no_alias
+                                .get(..open)
+                                .unwrap_or_default()
+                                .trim()
+                                .trim_end_matches("::");
                             let base_segments: Vec<String> = base
                                 .split("::")
                                 .filter(|s| !s.is_empty())
-                                .map(|s| s.to_string())
+                                .map(std::string::ToString::to_string)
                                 .collect();
-                            for part in body_no_alias[open + 1..close].split(',') {
+                            let grouped = open
+                                .checked_add(1)
+                                .and_then(|start| body_no_alias.get(start..close))
+                                .unwrap_or_default();
+                            for part in grouped.split(',') {
                                 let sym = part.trim();
                                 if sym.is_empty() {
                                     continue;
@@ -852,13 +930,12 @@ impl DocEngine {
                         let segs: Vec<String> = body_no_alias
                             .split("::")
                             .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
+                            .map(std::string::ToString::to_string)
                             .collect();
                         if segs.is_empty() {
                             resolution.diagnostics.push("Empty path".into());
-                        } else {
-                            let (modules, last) = segs.split_at(segs.len() - 1);
-                            items.push((modules.to_vec(), last[0].clone()));
+                        } else if let Some((last, modules)) = segs.split_last() {
+                            items.push((modules.to_vec(), last.clone()));
                         }
                     }
                     work_items = work_items.saturating_add(items.len());
@@ -873,7 +950,7 @@ impl DocEngine {
                         check_budget()?;
                         resolution.requested_symbols.push(symbol.clone());
                         let module_segments = if module_segments.first() == Some(&params.package) {
-                            &module_segments[1..]
+                            module_segments.get(1..).unwrap_or_default()
                         } else {
                             &module_segments
                         };
@@ -928,18 +1005,17 @@ impl DocEngine {
                                         let segs: Vec<String> = target_path
                                             .split("::")
                                             .filter(|s| !s.is_empty())
-                                            .map(|s| s.to_string())
+                                            .map(std::string::ToString::to_string)
                                             .collect();
-                                        if !segs.is_empty() {
-                                            let (mods, last) = segs.split_at(segs.len() - 1);
+                                        if let Some((last, mods)) = segs.split_last() {
                                             let (file_candidate, _) =
                                                 Self::resolve_rust_module_file(&module_root, mods)?;
                                             if let Some(fc) = file_candidate {
-                                                queue.push(last[0].clone());
+                                                queue.push(last.clone());
                                                 if fc != file_path {
                                                     let locs2 = Self::search_rust_symbols_in_file(
                                                         &fc,
-                                                        std::slice::from_ref(&last[0]),
+                                                        std::slice::from_ref(last),
                                                     )
                                                     .unwrap_or_default();
                                                     for (s2, l2, k2) in locs2 {
@@ -998,13 +1074,16 @@ impl DocEngine {
                     }
 
                     reserve_results(&mut result_count, resolution.resolved.len())?;
-                    cache_mutex.lock().unwrap().insert(
-                        "rust",
-                        &params.package,
-                        &rust_cache_scope,
-                        &raw,
-                        resolution.clone(),
-                    );
+                    cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            "rust",
+                            &params.package,
+                            &rust_cache_scope,
+                            &raw,
+                            resolution.clone(),
+                        );
                     results.push(resolution);
                 }
             }
@@ -1019,12 +1098,11 @@ impl DocEngine {
                 let context_key = package_root.to_string_lossy().to_string();
                 for raw in import_lines {
                     check_budget()?;
-                    if let Some(cached) = cache_mutex.lock().unwrap().get(
-                        "python",
-                        &params.package,
-                        &context_key,
-                        &raw,
-                    ) {
+                    let cached = cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get("python", &params.package, &context_key, &raw);
+                    if let Some(cached) = cached {
                         reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
@@ -1058,8 +1136,10 @@ impl DocEngine {
                                 }
                                 let mod_segs: Vec<&str> =
                                     module_part.split('.').filter(|s| !s.is_empty()).collect();
-                                resolution.module_path =
-                                    mod_segs.iter().map(|s| s.to_string()).collect();
+                                resolution.module_path = mod_segs
+                                    .iter()
+                                    .map(std::string::ToString::to_string)
+                                    .collect();
                                 // Build path
                                 let (file_path, is_pkg) =
                                     Self::python_module_to_file(&package_root, &mod_segs)?;
@@ -1128,13 +1208,15 @@ impl DocEngine {
                         if let Some(rest) = raw.strip_prefix("import ") {
                             let segs: Vec<&str> =
                                 rest.split('.').filter(|s| !s.is_empty()).collect();
-                            resolution.module_path = segs.iter().map(|s| s.to_string()).collect();
+                            resolution.module_path =
+                                segs.iter().map(std::string::ToString::to_string).collect();
                             // Just resolve file; no specific symbols
                             let (file_path, _is_pkg) =
                                 Self::python_module_to_file(&package_root, &segs)?;
+                            let symbol = segs.last().copied().unwrap_or_default().to_string();
                             if let Some(fp) = file_path {
                                 resolution.resolved.push(ImportSymbolLocation {
-                                    symbol: segs.last().unwrap().to_string(),
+                                    symbol,
                                     file: fp.to_string_lossy().into(),
                                     line: 1,
                                     column: 1,
@@ -1146,7 +1228,7 @@ impl DocEngine {
                                 });
                             } else {
                                 resolution.resolved.push(ImportSymbolLocation {
-                                    symbol: segs.last().unwrap().to_string(),
+                                    symbol,
                                     file: format!("{}/(unresolved module)", package_root.display()),
                                     line: 1,
                                     column: 1,
@@ -1164,13 +1246,16 @@ impl DocEngine {
                             .push("Unsupported python import form".into());
                     }
                     reserve_results(&mut result_count, resolution.resolved.len())?;
-                    cache_mutex.lock().unwrap().insert(
-                        "python",
-                        &params.package,
-                        &context_key,
-                        &raw,
-                        resolution.clone(),
-                    );
+                    cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            "python",
+                            &params.package,
+                            &context_key,
+                            &raw,
+                            resolution.clone(),
+                        );
                     results.push(resolution);
                 }
             }
@@ -1185,18 +1270,15 @@ impl DocEngine {
                 // Precompile regexes once outside the per-line loop (Clippy: regex_creation_in_loops)
                 let import_re = regex::Regex::new(
                     r#"^import\s+(?P<what>[\s\*\{\}\w,]*?)\s+from\s+["'](?P<mod>[^"']+)["']"#,
-                )
-                .unwrap();
-                let simple_import_re =
-                    regex::Regex::new(r#"^import\s+["'](?P<mod>[^"']+)["'];?"#).unwrap();
+                )?;
+                let simple_import_re = regex::Regex::new(r#"^import\s+["'](?P<mod>[^"']+)["'];?"#)?;
                 for raw in import_lines {
                     check_budget()?;
-                    if let Some(cached) =
-                        cache_mutex
-                            .lock()
-                            .unwrap()
-                            .get("node", &params.package, &context_key, &raw)
-                    {
+                    let cached = cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get("node", &params.package, &context_key, &raw);
+                    if let Some(cached) = cached {
                         reserve_results(&mut result_count, cached.resolved.len())?;
                         results.push(cached);
                         continue;
@@ -1217,8 +1299,18 @@ impl DocEngine {
                     // reuse precompiled import_re
                     let re = &import_re;
                     if let Some(caps) = re.captures(&raw) {
-                        let module_path: &str = caps.name("mod").unwrap().as_str();
-                        let what_raw = caps.name("what").unwrap().as_str().trim();
+                        let Some(module_path) = caps.name("mod").map(|capture| capture.as_str())
+                        else {
+                            resolution
+                                .diagnostics
+                                .push("Node import has no module".into());
+                            results.push(resolution);
+                            continue;
+                        };
+                        let what_raw = caps
+                            .name("what")
+                            .map(|capture| capture.as_str().trim())
+                            .unwrap_or_default();
                         let (file_path, is_dir) =
                             Self::node_module_to_file(&package_root, &params.package, module_path)?;
                         if what_raw.starts_with('{') && what_raw.ends_with('}') {
@@ -1353,7 +1445,15 @@ impl DocEngine {
                         // Fallback simple: import "module";
                         let re2 = &simple_import_re;
                         if let Some(caps) = re2.captures(&raw) {
-                            let module_path = caps.name("mod").unwrap().as_str();
+                            let Some(module_path) =
+                                caps.name("mod").map(|capture| capture.as_str())
+                            else {
+                                resolution
+                                    .diagnostics
+                                    .push("Node import has no module".into());
+                                results.push(resolution);
+                                continue;
+                            };
                             let (file_path, is_dir) = Self::node_module_to_file(
                                 &package_root,
                                 &params.package,
@@ -1395,13 +1495,16 @@ impl DocEngine {
                             .push("Unsupported Node import form".into());
                     }
                     reserve_results(&mut result_count, resolution.resolved.len())?;
-                    cache_mutex.lock().unwrap().insert(
-                        "node",
-                        &params.package,
-                        &context_key,
-                        &raw,
-                        resolution.clone(),
-                    );
+                    cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            "node",
+                            &params.package,
+                            &context_key,
+                            &raw,
+                            resolution.clone(),
+                        );
                     results.push(resolution);
                 }
             }
@@ -1473,12 +1576,12 @@ impl DocEngine {
                         r"(fn|struct|enum|trait|type|const|static)\s+{}",
                         regex::escape(sym)
                     ))
-                    .unwrap()
-                    .captures(mat.as_str());
+                    .ok()
+                    .and_then(|regex| regex.captures(mat.as_str()));
                     let kind = kind_caps
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str().to_string());
-                    let line = content[..mat.start()].lines().count() as u32 + 1;
+                    let line = one_based_line(&content, mat.start());
                     out.push((sym.clone(), line, kind));
                 }
             }
@@ -1487,7 +1590,7 @@ impl DocEngine {
     }
 
     /// Scan a Rust source file for simple `pub use path::to::Symbol;` re-exports.
-    /// Returns Vec of (public_symbol, target_full_path).
+    /// Returns Vec of (`public_symbol`, `target_full_path`).
     fn scan_rust_reexports(file: &std::path::Path) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         crate::doc_engine::finder::ensure_source_file_size(file)?;
@@ -1495,16 +1598,18 @@ impl DocEngine {
             // Pattern: pub use foo::bar::Baz;
             let re = Regex::new(r"(?m)^\s*pub\s+use\s+([A-Za-z0-9_:]+)::([A-Za-z0-9_]+)\s*;")?;
             for caps in re.captures_iter(&content) {
-                let base = caps.get(1).unwrap().as_str();
-                let sym = caps.get(2).unwrap().as_str();
-                out.push((sym.to_string(), format!("{base}::{sym}")));
+                if let (Some(base), Some(symbol)) = (caps.get(1), caps.get(2)) {
+                    let base = base.as_str();
+                    let symbol = symbol.as_str();
+                    out.push((symbol.to_string(), format!("{base}::{symbol}")));
+                }
             }
         }
         Ok(out)
     }
 
     /// Convert Python module path segments (relative to package root) into a source file.
-    /// Returns (Some(file_path), is_package_init) if resolved.
+    /// Returns (`Some(file_path)`, `is_package_init`) if resolved.
     fn python_module_to_file(
         package_root: &std::path::Path,
         segments: &[&str],
@@ -1529,7 +1634,7 @@ impl DocEngine {
                 .as_deref()
                 .is_some_and(|name| segment.replace('-', "_") == name)
         }) {
-            &segments[1..]
+            segments.get(1..).unwrap_or_default()
         } else {
             segments
         };
@@ -1561,18 +1666,17 @@ impl DocEngine {
     /// Heuristic Python symbol search: looks for class / def definitions.
     fn search_python_symbol(file: &std::path::Path, symbol: &str) -> Result<Option<(u32, String)>> {
         crate::doc_engine::finder::ensure_source_file_size(file)?;
-        let content = match std::fs::read_to_string(file) {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
+        let Ok(content) = std::fs::read_to_string(file) else {
+            return Ok(None);
         };
         let class_re = Regex::new(&format!(r"(?m)^class\s+{}\b", regex::escape(symbol)))?;
         if let Some(m) = class_re.find(&content) {
-            let line = content[..m.start()].lines().count() as u32 + 1;
+            let line = one_based_line(&content, m.start());
             return Ok(Some((line, "class".into())));
         }
         let def_re = Regex::new(&format!(r"(?m)^def\s+{}\b", regex::escape(symbol)))?;
         if let Some(m) = def_re.find(&content) {
-            let line = content[..m.start()].lines().count() as u32 + 1;
+            let line = one_based_line(&content, m.start());
             return Ok(Some((line, "function".into())));
         }
         if let Some(line) = Self::python_all_export_line(&content, symbol)? {
@@ -1593,18 +1697,15 @@ impl DocEngine {
         let Some(found) = symbol_re.find(items.as_str()) else {
             return Ok(None);
         };
-        let offset = items.start() + found.start();
-        Ok(Some(
-            content[..offset]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count() as u32
-                + 1,
-        ))
+        let offset = items
+            .start()
+            .checked_add(found.start())
+            .ok_or_else(|| anyhow::anyhow!("Python export byte offset overflow"))?;
+        Ok(Some(one_based_line(content, offset)))
     }
 
     /// Resolve a Node (ESM) module path to a concrete file (js/ts) or directory index.
-    /// Returns (file_path, is_directory_index).
+    /// Returns (`file_path`, `is_directory_index`).
     fn node_module_to_file(
         package_root: &std::path::Path,
         package_name: &str,
@@ -1664,9 +1765,8 @@ impl DocEngine {
         symbols: &[&str],
     ) -> Result<HashMap<String, (u32, String)>> {
         crate::doc_engine::finder::ensure_source_file_size(file)?;
-        let content = match std::fs::read_to_string(file) {
-            Ok(c) => c,
-            Err(_) => return Ok(HashMap::new()),
+        let Ok(content) = std::fs::read_to_string(file) else {
+            return Ok(HashMap::new());
         };
         let requested: HashSet<&str> = symbols.iter().copied().collect();
         let declaration = Regex::new(
@@ -1674,11 +1774,19 @@ impl DocEngine {
         )?;
         let mut found = HashMap::new();
         for captures in declaration.captures_iter(&content) {
-            let name = captures.name("name").expect("name capture").as_str();
+            let Some(name) = captures.name("name").map(|capture| capture.as_str()) else {
+                continue;
+            };
             if requested.contains(name) && !found.contains_key(name) {
-                let matched = captures.get(0).expect("full declaration capture");
-                let line = content[..matched.start()].lines().count() as u32 + 1;
-                let kind = match captures.name("kind").expect("kind capture").as_str() {
+                let Some(matched) = captures.get(0) else {
+                    continue;
+                };
+                let line = one_based_line(&content, matched.start());
+                let kind = match captures
+                    .name("kind")
+                    .map(|capture| capture.as_str())
+                    .unwrap_or_default()
+                {
                     "let" | "var" => "var",
                     other => other,
                 };
@@ -1689,6 +1797,9 @@ impl DocEngine {
     }
 
     /// Get implementation context from a local environment for various languages.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_implementation_context(
         &self,
         language: &str,
@@ -1735,8 +1846,7 @@ impl DocEngine {
                     .await
             }
             _ => anyhow::bail!(
-                "Unsupported language: '{}'. Supported languages are 'python' and 'node'.",
-                language
+                "Unsupported language: '{language}'. Supported languages are 'python' and 'node'."
             ),
         }
     }
@@ -1801,6 +1911,9 @@ impl DocEngine {
     }
 
     /// Clear all cache entries
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn clear_all_cache(&self) -> Result<CacheOperationResult> {
         {
             let mut mem = self.memory_cache.lock().await;
@@ -1814,23 +1927,35 @@ impl DocEngine {
     }
 
     /// Clear cache entries for a specific crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(clippy::unused_async, reason = "keeps the cache API uniformly async")]
     pub async fn clear_crate_cache(&self, crate_name: &str) -> Result<CacheOperationResult> {
         self.cache.clear_crate(crate_name)
     }
 
     /// Get cache statistics
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(clippy::unused_async, reason = "keeps the cache API uniformly async")]
     pub async fn get_cache_stats(&self) -> Result<CacheStatistics> {
         self.cache.get_enhanced_stats()
     }
 
     /// Cleanup expired cache entries
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(clippy::unused_async, reason = "keeps the cache API uniformly async")]
     pub async fn cleanup_expired_cache(&self) -> Result<CacheOperationResult> {
         self.cache.cleanup_expired_entries()
     }
 
     /// Fetch search index from docs.rs
     async fn fetch_search_index(&self, crate_name: &str, version: &str) -> Result<SearchIndexData> {
-        let scraper = scraper::DocsRsScraper::new();
+        let scraper = scraper::DocsRsScraper::new()?;
         scraper.fetch_search_index(crate_name, version).await
     }
 }
@@ -1849,6 +1974,9 @@ pub struct CrateDocumentation {
 
 impl CrateDocumentation {
     /// Create new crate documentation from search index data
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn new_from_search_index(
         search_index_data: SearchIndexData,
         index_core: &IndexCore,
@@ -1886,15 +2014,21 @@ impl CrateDocumentation {
     }
 
     /// Get documentation for a specific item (now uses on-demand scraping)
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_item_doc(&self, path: &str) -> Result<ItemDoc> {
         // Use scraper to fetch item documentation on-demand
-        let scraper = scraper::DocsRsScraper::new();
+        let scraper = scraper::DocsRsScraper::new()?;
         scraper
             .fetch_item_doc(&self.crate_name, &self.version, path)
             .await
     }
 
     /// List all implementations of a trait
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn list_trait_impls(&self, trait_path: &str) -> Result<Vec<TraitImpl>> {
         let impls = self.trait_impl_index.get_trait_impls(trait_path)?;
         // Convert from index_core types to doc_engine types
@@ -1905,7 +2039,7 @@ impl CrateDocumentation {
                 trait_path: impl_data.trait_path,
                 generics: impl_data.generics,
                 where_clause: impl_data.where_clause,
-                source_span: convert_source_location(impl_data.source_span),
+                source_span: impl_data.source_span.map(Into::into),
                 impl_id: impl_data.impl_id,
                 items: impl_data
                     .items
@@ -1915,7 +2049,7 @@ impl CrateDocumentation {
                         kind: item.kind,
                         signature: item.signature,
                         doc: item.doc,
-                        source_location: convert_source_location(item.source_location),
+                        source_location: item.source_location.map(Into::into),
                     })
                     .collect(),
                 is_blanket: impl_data.is_blanket,
@@ -1925,6 +2059,9 @@ impl CrateDocumentation {
     }
 
     /// List all trait implementations for a type
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn list_impls_for_type(&self, type_path: &str) -> Result<Vec<TypeImpl>> {
         let impls = self.trait_impl_index.get_type_impls(type_path)?;
         // Convert from index_core types to doc_engine types
@@ -1934,7 +2071,7 @@ impl CrateDocumentation {
                 trait_path: impl_data.trait_path,
                 generics: impl_data.generics,
                 where_clause: impl_data.where_clause,
-                source_span: convert_source_location(impl_data.source_span),
+                source_span: impl_data.source_span.map(Into::into),
                 impl_id: impl_data.impl_id,
                 items: impl_data
                     .items
@@ -1944,7 +2081,7 @@ impl CrateDocumentation {
                         kind: item.kind,
                         signature: item.signature,
                         doc: item.doc,
-                        source_location: convert_source_location(item.source_location),
+                        source_location: item.source_location.map(Into::into),
                     })
                     .collect(),
                 is_blanket: impl_data.is_blanket,
@@ -1954,21 +2091,27 @@ impl CrateDocumentation {
     }
 
     /// Get source code snippet for an item
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn source_snippet(
         &self,
         item_path: &str,
         context_lines: u32,
     ) -> Result<SourceSnippet> {
-        if self.find_item_by_path(item_path)?.is_none() {
-            return Err(anyhow::anyhow!("Item not found: {}", item_path));
+        if self.find_item_by_path(item_path).is_none() {
+            return Err(anyhow::anyhow!("Item not found: {item_path}"));
         }
-        let scraper = scraper::DocsRsScraper::new();
+        let scraper = scraper::DocsRsScraper::new()?;
         scraper
             .fetch_source_snippet(&self.crate_name, &self.version, item_path, context_lines)
             .await
     }
 
     /// Search for symbols within the crate
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn search_symbols(
         &self,
         query: &str,
@@ -1976,7 +2119,8 @@ impl CrateDocumentation {
         limit: u32,
     ) -> Result<Vec<SymbolSearchResult>> {
         if let Some(symbol_index) = &self.symbol_index {
-            let results = symbol_index.search(query, kinds, limit as usize)?;
+            let results =
+                symbol_index.search(query, kinds, usize::try_from(limit).unwrap_or(usize::MAX))?;
             // Convert from index_core types to doc_engine types
             Ok(results
                 .into_iter()
@@ -1985,7 +2129,7 @@ impl CrateDocumentation {
                     kind: result.kind,
                     score: result.score,
                     doc_summary: result.doc_summary,
-                    source_location: convert_source_location(result.source_location),
+                    source_location: result.source_location.map(Into::into),
                     visibility: result.visibility,
                     signature: result.signature,
                     module_path: result.module_path,
@@ -1997,7 +2141,7 @@ impl CrateDocumentation {
     }
 
     /// Find an item by its path in search index data
-    fn find_item_by_path(&self, path: &str) -> Result<Option<SearchIndexItem>> {
+    fn find_item_by_path(&self, path: &str) -> Option<SearchIndexItem> {
         let requested = path
             .strip_prefix(&format!("{}::", self.crate_name))
             .unwrap_or(path);
@@ -2008,15 +2152,21 @@ impl CrateDocumentation {
                 .unwrap_or(&item.path);
             let legacy_full_path = format!("{indexed}::{}", item.name);
             if indexed == requested || legacy_full_path == requested {
-                return Ok(Some(item.clone()));
+                return Some(item.clone());
             }
         }
-        Ok(None)
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
     #[cfg(feature = "integration-tests")]
     use std::fs;

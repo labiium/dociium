@@ -29,6 +29,13 @@ struct LocalCandidate {
 /// This looks for the crate in the local cargo registry (or Rust sysroot for
 /// standard library crates) and extracts `///` style documentation comments for
 /// the requested item path.
+///
+/// # Errors
+/// Returns an error when the operation cannot be completed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scan is a single bounded validation and extraction pass"
+)]
 pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) -> Result<ItemDoc> {
     let crate_root = finder::find_rust_crate_path(crate_name, version)?;
     let canonical_root = std::fs::canonicalize(&crate_root)?;
@@ -47,7 +54,7 @@ pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) ->
     for entry in WalkDir::new(&canonical_root)
         .follow_links(false)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
     {
         if entry.path().extension().and_then(|s| s.to_str()) == Some("rs") {
             let file = std::fs::canonicalize(entry.path())?;
@@ -55,7 +62,7 @@ pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) ->
                 continue;
             }
             finder::ensure_source_file_size(&file)?;
-            scanned_files += 1;
+            scanned_files = scanned_files.saturating_add(1);
             scanned_bytes = scanned_bytes.saturating_add(std::fs::metadata(&file)?.len());
             if scanned_files > 10_000 || scanned_bytes > 64 * 1024 * 1024 {
                 return Err(anyhow!("Rust crate exceeds documentation scan limits"));
@@ -94,8 +101,11 @@ pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) ->
                     .name("sig")
                     .ok_or_else(|| anyhow!("Local declaration match has no signature"))?
                     .start();
-                let line = content[..sig_start].lines().count() + 1;
-                let docs = extract_preceding_rustdoc(&content, line - 1);
+                let content_before_signature = content
+                    .get(..sig_start)
+                    .ok_or_else(|| anyhow!("Invalid declaration byte range"))?;
+                let line = content_before_signature.lines().count().saturating_add(1);
+                let docs = extract_preceding_rustdoc(&content, line.saturating_sub(1));
                 if docs.trim().is_empty() {
                     continue;
                 }
@@ -105,27 +115,24 @@ pub fn fetch_local_item_doc(crate_name: &str, version: &str, item_path: &str) ->
                     signature,
                     kind,
                     file: entry.path().to_path_buf(),
-                    line: line as u32,
+                    line: u32::try_from(line).context("Source line number exceeds u32")?,
                 });
             }
         }
     }
 
     let candidate = match candidates.len() {
-        1 => candidates.pop().expect("candidate count checked"),
+        1 => candidates
+            .pop()
+            .ok_or_else(|| anyhow!("Expected one local documentation candidate"))?,
         0 => {
             return Err(anyhow!(
-                "No complete exact local documentation found for '{}' in crate '{}'",
-                item_path,
-                crate_name
+                "No complete exact local documentation found for '{item_path}' in crate '{crate_name}'"
             ));
         }
         count => {
             return Err(anyhow!(
-                "Ambiguous local documentation for '{}' in crate '{}': {} exact declarations",
-                item_path,
-                crate_name,
-                count
+                "Ambiguous local documentation for '{item_path}' in crate '{crate_name}': {count} exact declarations"
             ));
         }
     };
@@ -174,10 +181,10 @@ fn parse_requested_item(crate_name: &str, item_path: &str) -> Result<RequestedIt
         });
 
     if !is_rust_identifier(item_name) {
-        return Err(anyhow!("Invalid Rust item identifier '{}'", item_name));
+        return Err(anyhow!("Invalid Rust item identifier '{item_name}'"));
     }
     if parts.iter().any(|part| !is_rust_identifier(part)) {
-        return Err(anyhow!("Invalid module qualifier in '{}'", item_path));
+        return Err(anyhow!("Invalid module qualifier in '{item_path}'"));
     }
 
     Ok(RequestedItem {
@@ -235,11 +242,17 @@ fn extract_preceding_rustdoc(content: &str, signature_line_index: usize) -> Stri
     }
 
     let docs_end = cursor;
-    while cursor > 0 && lines[cursor - 1].trim_start().starts_with("///") {
-        cursor -= 1;
+    while cursor
+        .checked_sub(1)
+        .and_then(|index| lines.get(index))
+        .is_some_and(|line| line.trim_start().starts_with("///"))
+    {
+        cursor = cursor.saturating_sub(1);
     }
 
-    lines[cursor..docs_end]
+    lines
+        .get(cursor..docs_end)
+        .unwrap_or_default()
         .iter()
         .map(|line| {
             line.trim_start()
@@ -257,16 +270,17 @@ fn preceding_attribute_start(lines: &[&str], end: usize) -> Option<usize> {
         return None;
     }
 
-    let mut balance = 0_i32;
-    for index in (0..end).rev() {
-        let trimmed = lines[index].trim();
-        balance += trimmed.chars().filter(|ch| *ch == ']').count() as i32;
-        balance -= trimmed.chars().filter(|ch| *ch == '[').count() as i32;
+    let mut balance = 0_usize;
+    for (index, line) in lines.get(..end)?.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        balance = balance
+            .saturating_add(trimmed.chars().filter(|ch| *ch == ']').count())
+            .saturating_sub(trimmed.chars().filter(|ch| *ch == '[').count());
 
-        if trimmed.starts_with("#[") && balance <= 0 {
+        if trimmed.starts_with("#[") && balance == 0 {
             return Some(index);
         }
-        if balance <= 0 {
+        if balance == 0 {
             return None;
         }
     }
@@ -282,6 +296,11 @@ fn signature_is_usable(signature: &str) -> bool {
 
 #[cfg(test)]
 mod unit_tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
     #[test]
@@ -308,6 +327,11 @@ mod unit_tests {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     #[cfg(feature = "integration-tests")]
     use super::*;
 

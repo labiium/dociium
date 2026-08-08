@@ -19,9 +19,9 @@ const MAX_RUSTDOC_ITEMS: usize = 250_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RustdocAssets {
-    crate_root_url: Url,
-    search_root_url: Url,
-    all_items_url: Url,
+    crate_root: Url,
+    search_root: Url,
+    all_items: Url,
 }
 
 #[derive(Debug, Clone)]
@@ -67,27 +67,36 @@ impl Default for ScraperConfig {
 
 impl DocsRsScraper {
     /// Create a new docs.rs scraper
-    pub fn new() -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be initialized.
+    pub fn new() -> Result<Self> {
         Self::with_config(ScraperConfig::default())
     }
 
     /// Create a new docs.rs scraper with custom configuration
-    pub fn with_config(config: ScraperConfig) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be initialized.
+    pub fn with_config(config: ScraperConfig) -> Result<Self> {
         let client = Client::builder()
             .timeout(config.timeout)
-            .user_agent(&config.user_agent)
+            .user_agent(config.user_agent)
             .gzip(true)
             .build()
-            .expect("Failed to create HTTP client for scraper");
+            .context("Failed to create HTTP client for scraper")?;
 
-        Self {
+        Ok(Self {
             client,
             base_url: "https://docs.rs".to_string(),
-        }
+        })
     }
 
     /// Fetch and parse documentation for a specific item
     #[instrument(skip(self), fields(crate_name = %crate_name, version = %version, item_path = %item_path))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn fetch_item_doc(
         &self,
         crate_name: &str,
@@ -104,13 +113,18 @@ impl DocsRsScraper {
             .discover_item_url(crate_name, version, item_path)
             .await?;
         debug!("Fetching from URL: {}", url);
+        let item_anchor = Url::parse(&url)
+            .context("Invalid discovered rustdoc item URL")?
+            .fragment()
+            .map(str::to_string);
 
         // Fetch the HTML content
         let html_content = self.fetch_html(&url).await?;
         let document = Html::parse_document(&html_content);
 
         // Parse the documentation content
-        let item_doc = self.parse_item_documentation(&document, item_path)?;
+        let item_doc =
+            Self::parse_item_documentation_at(&document, item_path, item_anchor.as_deref())?;
 
         info!("Successfully fetched documentation for {}", item_path);
         Ok(item_doc)
@@ -118,6 +132,9 @@ impl DocsRsScraper {
 
     /// Fetch the real source range linked from a rustdoc item page.
     #[instrument(skip(self), fields(crate_name = %crate_name, version = %version, item_path = %item_path))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn fetch_source_snippet(
         &self,
         crate_name: &str,
@@ -128,17 +145,26 @@ impl DocsRsScraper {
         let item_url = self
             .discover_item_url(crate_name, version, item_path)
             .await?;
+        let item_url = Url::parse(&item_url)
+            .with_context(|| format!("Invalid rustdoc item URL for {item_path}"))?;
+        let item_anchor = item_url.fragment().map(str::to_string);
         let item_html = self
-            .fetch_html(&item_url)
+            .fetch_html(item_url.as_str())
             .await
             .with_context(|| format!("Failed to fetch rustdoc item page {item_url}"))?;
         let source_href = {
             let item_document = Html::parse_document(&item_html);
-            let source_selector =
-                Selector::parse("a.src, a.src-link").expect("valid source-link selector");
-            item_document
-                .select(&source_selector)
-                .find_map(|element| element.value().attr("href"))
+            let source_selector = Selector::parse("a.src, a.src-link")
+                .map_err(|error| anyhow!("Invalid source-link selector: {error}"))?;
+            let source_link = if let Some(anchor) = item_anchor.as_deref() {
+                Self::associated_item_section(&item_document, anchor)?
+                    .select(&source_selector)
+                    .next()
+            } else {
+                item_document.select(&source_selector).next()
+            };
+            source_link
+                .and_then(|element| element.value().attr("href"))
                 .map(str::to_string)
                 .ok_or_else(|| {
                     anyhow!(
@@ -146,14 +172,12 @@ impl DocsRsScraper {
                     )
                 })?
         };
-        let source_location = self.parse_source_location(&source_href).with_context(|| {
+        let source_location = Self::parse_source_location(&source_href).with_context(|| {
             format!(
                 "Invalid rustdoc source link for {crate_name}@{version}::{item_path}: {source_href}"
             )
         })?;
 
-        let item_url = Url::parse(&item_url)
-            .with_context(|| format!("Invalid rustdoc item URL: {item_url}"))?;
         let mut source_url = item_url
             .join(&source_href)
             .with_context(|| format!("Invalid relative rustdoc source URL: {source_href}"))?;
@@ -164,11 +188,14 @@ impl DocsRsScraper {
             .fetch_html(source_url.as_str())
             .await
             .with_context(|| format!("Failed to fetch rustdoc source page {source_url}"))?;
-        self.parse_source_snippet(&source_html, &source_location, context_lines, item_path)
+        Self::parse_source_snippet(&source_html, &source_location, context_lines, item_path)
     }
 
     /// Fetch and parse the search index for an entire crate
     #[instrument(skip(self), fields(crate_name = %crate_name, version = %version))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn fetch_search_index(
         &self,
         crate_name: &str,
@@ -188,15 +215,15 @@ impl DocsRsScraper {
             Ok(assets) => {
                 debug!(
                     "Fetching modern sharded rustdoc search root from {}",
-                    assets.search_root_url
+                    assets.search_root
                 );
                 let root_payload = self
-                    .fetch_text(assets.search_root_url.as_str())
+                    .fetch_text(assets.search_root.as_str())
                     .await
                     .with_context(|| {
                         format!(
                             "Failed to fetch modern rustdoc search root {}",
-                            assets.search_root_url
+                            assets.search_root
                         )
                     })?;
                 match self
@@ -211,19 +238,19 @@ impl DocsRsScraper {
                         warn!(
                             "Unable to decode modern rustdoc Stringdex index ({stringdex_error:#}); \
                              falling back to {}",
-                            assets.all_items_url
+                            assets.all_items
                         );
                         let all_items_html = self
-                            .fetch_html(assets.all_items_url.as_str())
+                            .fetch_html(assets.all_items.as_str())
                             .await
                             .with_context(|| {
-                            format!(
-                                "Stringdex decoding failed ({stringdex_error:#}); fallback \
+                                format!(
+                                    "Stringdex decoding failed ({stringdex_error:#}); fallback \
                                      rustdoc item catalogue fetch also failed: {}",
-                                assets.all_items_url
-                            )
-                        })?;
-                        self.parse_all_items(&all_items_html, crate_name, version)?
+                                    assets.all_items
+                                )
+                            })?;
+                        Self::parse_all_items(&all_items_html, crate_name, version)?
                     }
                 }
             }
@@ -241,7 +268,7 @@ impl DocsRsScraper {
                         "Modern rustdoc discovery failed ({modern_error:#}); legacy search index fetch also failed"
                     )
                 })?;
-                self.parse_search_index(&legacy_payload, crate_name, version)?
+                Self::parse_search_index(&legacy_payload, crate_name, version)?
             }
         };
 
@@ -277,7 +304,7 @@ impl DocsRsScraper {
     fn parse_rustdoc_assets(&self, html: &str, crate_root_url: &Url) -> Result<RustdocAssets> {
         let document = Html::parse_document(html);
         let selector = Selector::parse("meta[name=\"rustdoc-vars\"]")
-            .expect("valid rustdoc metadata selector");
+            .map_err(|error| anyhow!("Invalid rustdoc metadata selector: {error}"))?;
         let metadata = document
             .select(&selector)
             .next()
@@ -311,17 +338,20 @@ impl DocsRsScraper {
         self.ensure_docs_rs_url(&all_items_url)?;
 
         Ok(RustdocAssets {
-            crate_root_url: crate_root_url.clone(),
-            search_root_url,
-            all_items_url,
+            crate_root: crate_root_url.clone(),
+            search_root: search_root_url,
+            all_items: all_items_url,
         })
     }
 
-    fn parse_stringdex_root(&self, payload: &str) -> Result<HashMap<String, StringdexColumnMeta>> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the parser validates one compact Stringdex metadata record"
+    )]
+    fn parse_stringdex_root(payload: &str) -> Result<HashMap<String, StringdexColumnMeta>> {
         if payload.len() > MAX_RUSTDOC_RESOURCE_BYTES {
             return Err(anyhow!(
-                "Rustdoc sharded search root exceeds {} bytes",
-                MAX_RUSTDOC_RESOURCE_BYTES
+                "Rustdoc sharded search root exceeds {MAX_RUSTDOC_RESOURCE_BYTES} bytes"
             ));
         }
 
@@ -384,8 +414,7 @@ impl DocsRsScraper {
             })?;
             if item_count > MAX_RUSTDOC_ITEMS {
                 return Err(anyhow!(
-                    "Stringdex {column_name} exceeds {} entries",
-                    MAX_RUSTDOC_ITEMS
+                    "Stringdex {column_name} exceeds {MAX_RUSTDOC_ITEMS} entries"
                 ));
             }
 
@@ -396,12 +425,19 @@ impl DocsRsScraper {
                     .ok_or_else(|| anyhow!("Stringdex {column_name} column is missing H"))?,
             )
             .with_context(|| format!("Invalid Stringdex {column_name} bucket hashes"))?;
-            if hash_bytes.len() % counts.len() != 0 {
+            if hash_bytes
+                .len()
+                .checked_rem(counts.len())
+                .is_none_or(|remainder| remainder != 0)
+            {
                 return Err(anyhow!(
                     "Stringdex {column_name} hash table does not align with its buckets"
                 ));
             }
-            let hash_width = hash_bytes.len() / counts.len();
+            let hash_width = hash_bytes
+                .len()
+                .checked_div(counts.len())
+                .ok_or_else(|| anyhow!("Stringdex {column_name} has no hash buckets"))?;
             if !(4..=32).contains(&hash_width) {
                 return Err(anyhow!(
                     "Stringdex {column_name} has unsupported hash width {hash_width}"
@@ -441,7 +477,7 @@ impl DocsRsScraper {
         crate_name: &str,
         version: &str,
     ) -> Result<SearchIndexData> {
-        let metadata = self.parse_stringdex_root(root_payload)?;
+        let metadata = Self::parse_stringdex_root(root_payload)?;
         let name_meta = metadata
             .get("name")
             .ok_or_else(|| anyhow!("Stringdex name metadata is unavailable"))?;
@@ -484,7 +520,7 @@ impl DocsRsScraper {
             )
             .await?;
 
-        self.normalize_stringdex_columns(
+        Self::normalize_stringdex_columns(
             crate_name,
             version,
             &names,
@@ -502,17 +538,14 @@ impl DocsRsScraper {
         expected_rows: Option<usize>,
     ) -> Result<StringdexColumn> {
         let resource_root = assets
-            .search_root_url
+            .search_root
             .join("./")
             .context("Invalid Stringdex resource root")?;
         let mut rows = Vec::new();
         let mut row_id = 0usize;
 
         for (bucket, (count, hash)) in metadata.counts.iter().zip(&metadata.hashes).enumerate() {
-            let hash = hash
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let hash = hex::encode(hash);
             let shard_url = resource_root
                 .join(&format!("{column_name}/{hash}.js"))
                 .with_context(|| {
@@ -535,14 +568,17 @@ impl DocsRsScraper {
             for value in values {
                 while metadata.empty_rows.contains(&row_id) {
                     rows.push(None);
-                    row_id += 1;
+                    row_id = row_id
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("Stringdex row index overflow"))?;
                 }
                 rows.push(Some(value));
-                row_id += 1;
+                row_id = row_id
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Stringdex row index overflow"))?;
                 if row_id > MAX_RUSTDOC_ITEMS {
                     return Err(anyhow!(
-                        "Stringdex {column_name} exceeds {} rows",
-                        MAX_RUSTDOC_ITEMS
+                        "Stringdex {column_name} exceeds {MAX_RUSTDOC_ITEMS} rows"
                     ));
                 }
             }
@@ -564,8 +600,11 @@ impl DocsRsScraper {
         Ok(rows)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "normalization validates and converts one synchronized column set"
+    )]
     fn normalize_stringdex_columns(
-        &self,
         crate_name: &str,
         version: &str,
         names: &StringdexColumn,
@@ -596,6 +635,22 @@ impl DocsRsScraper {
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("Stringdex name row {id} is empty"))
         };
+        let qualified_path_at = |id: usize| -> Result<String> {
+            let item_name = name_at(id)?;
+            let path_text =
+                string_at(paths, id)?.ok_or_else(|| anyhow!("Stringdex path row {id} is empty"))?;
+            let path: Vec<serde_json::Value> = serde_json::from_str(&path_text)
+                .with_context(|| format!("Invalid Stringdex path row {id}"))?;
+            let prefix = path
+                .get(1)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("Stringdex path row {id} has no module prefix"))?;
+            if prefix.is_empty() || prefix == item_name {
+                Ok(item_name)
+            } else {
+                Ok(format!("{prefix}::{item_name}"))
+            }
+        };
 
         let mut items = Vec::new();
         let mut item_paths = HashSet::new();
@@ -614,20 +669,24 @@ impl DocsRsScraper {
                 return Err(anyhow!("Stringdex entry row {id} is truncated"));
             }
             let reference = |position: usize| -> Result<Option<usize>> {
-                let raw = entry[position].as_u64().ok_or_else(|| {
-                    anyhow!("Stringdex entry row {id} reference {position} is not an integer")
-                })?;
+                let raw = entry
+                    .get(position)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        anyhow!("Stringdex entry row {id} reference {position} is not an integer")
+                    })?;
                 if raw == 0 {
                     Ok(None)
                 } else {
-                    usize::try_from(raw - 1)
+                    usize::try_from(raw.saturating_sub(1))
                         .map(Some)
                         .context("Stringdex row reference exceeds usize")
                 }
             };
             let crate_id = usize::try_from(
-                entry[0]
-                    .as_u64()
+                entry
+                    .first()
+                    .and_then(serde_json::Value::as_u64)
                     .ok_or_else(|| anyhow!("Stringdex entry row {id} has no crate reference"))?,
             )
             .context("Stringdex crate reference exceeds usize")?;
@@ -636,36 +695,28 @@ impl DocsRsScraper {
             }
 
             let kind_id = usize::try_from(
-                entry[1]
-                    .as_u64()
+                entry
+                    .get(1)
+                    .and_then(serde_json::Value::as_u64)
                     .ok_or_else(|| anyhow!("Stringdex entry row {id} has no item kind"))?,
             )
             .context("Stringdex item kind exceeds usize")?;
             let name = name_at(id)?;
             let module_path = if let Some(module_id) = reference(2)? {
-                let module_name = name_at(module_id)?;
-                let path_text = string_at(paths, module_id)?
-                    .ok_or_else(|| anyhow!("Stringdex module path row {module_id} is empty"))?;
-                let path: Vec<serde_json::Value> = serde_json::from_str(&path_text)
-                    .with_context(|| format!("Invalid Stringdex path row {module_id}"))?;
-                let prefix = path
-                    .get(1)
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        anyhow!("Stringdex path row {module_id} has no module prefix")
-                    })?;
-                if prefix.is_empty() {
-                    module_name
-                } else {
-                    format!("{prefix}::{module_name}")
-                }
+                qualified_path_at(module_id)?
             } else {
                 crate_name.replace('-', "_")
             };
-            let path = if module_path == name {
+            let parent_index = reference(4)?;
+            let owner_path = if let Some(parent_id) = parent_index {
+                qualified_path_at(parent_id)?
+            } else {
+                module_path
+            };
+            let path = if owner_path == name {
                 name.clone()
             } else {
-                format!("{module_path}::{name}")
+                format!("{owner_path}::{name}")
             };
             if !item_paths.insert(path.clone()) {
                 continue;
@@ -676,7 +727,7 @@ impl DocsRsScraper {
                 kind: Self::modern_kind_id_to_string(kind_id),
                 path,
                 description,
-                parent_index: reference(4)?,
+                parent_index,
             });
         }
 
@@ -742,12 +793,16 @@ impl DocsRsScraper {
                 let character = *chars
                     .get(offset)
                     .ok_or_else(|| anyhow!("unterminated Stringdex count"))?;
-                let code = character as u32;
+                let code = u32::from(character);
+                let nibble =
+                    usize::try_from(code & 0x0f).context("Stringdex count nibble exceeds usize")?;
                 value = value
                     .checked_mul(16)
-                    .and_then(|value| value.checked_add((code & 0x0f) as usize))
+                    .and_then(|value| value.checked_add(nibble))
                     .ok_or_else(|| anyhow!("Stringdex count overflow"))?;
-                offset += 1;
+                offset = offset
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Stringdex count offset overflow"))?;
                 if code >= 96 {
                     break;
                 }
@@ -760,8 +815,7 @@ impl DocsRsScraper {
     fn decode_stringdex_shard(payload: &str) -> Result<Vec<Vec<u8>>> {
         if payload.len() > MAX_RUSTDOC_RESOURCE_BYTES {
             return Err(anyhow!(
-                "Stringdex shard exceeds {} bytes",
-                MAX_RUSTDOC_RESOURCE_BYTES
+                "Stringdex shard exceeds {MAX_RUSTDOC_RESOURCE_BYTES} bytes"
             ));
         }
         let payload = payload.trim();
@@ -787,9 +841,11 @@ impl DocsRsScraper {
         let mut back_references: Vec<Vec<u8>> = Vec::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
-            let character = bytes[offset];
+            let character = *bytes
+                .get(offset)
+                .ok_or_else(|| anyhow!("Stringdex shard offset is out of bounds"))?;
             if (48..=63).contains(&character) {
-                let reference = usize::from(character - 48);
+                let reference = usize::from(character.saturating_sub(48));
                 values.push(
                     back_references
                         .get(reference)
@@ -798,7 +854,9 @@ impl DocsRsScraper {
                         })?
                         .clone(),
                 );
-                offset += 1;
+                offset = offset
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Stringdex shard offset overflow"))?;
                 continue;
             }
 
@@ -811,7 +869,9 @@ impl DocsRsScraper {
                     .checked_mul(16)
                     .and_then(|value| value.checked_add(usize::from(character & 0x0f)))
                     .ok_or_else(|| anyhow!("Stringdex shard item length overflow"))?;
-                offset += 1;
+                offset = offset
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Stringdex shard offset overflow"))?;
                 if character >= 96 {
                     break;
                 }
@@ -829,8 +889,7 @@ impl DocsRsScraper {
             back_references.truncate(16);
             if values.len() > MAX_RUSTDOC_ITEMS {
                 return Err(anyhow!(
-                    "Stringdex shard exceeds {} values",
-                    MAX_RUSTDOC_ITEMS
+                    "Stringdex shard exceeds {MAX_RUSTDOC_ITEMS} values"
                 ));
             }
         }
@@ -857,13 +916,11 @@ impl DocsRsScraper {
                     escaped = true;
                     continue;
                 }
-                let code = character as u32;
-                if code > u8::MAX.into() {
-                    return Err(anyhow!(
-                        "Stringdex string literal contains a non-byte character"
-                    ));
-                }
-                output.push(code as u8);
+                let code = u32::from(character);
+                output.push(
+                    u8::try_from(code)
+                        .context("Stringdex string literal contains a non-byte character")?,
+                );
                 continue;
             }
 
@@ -885,24 +942,24 @@ impl DocsRsScraper {
                         chars.next();
                     }
                 }
-                'x' => output.push(Self::decode_hex_escape(&mut chars, 2)? as u8),
+                'x' => output.push(
+                    u8::try_from(Self::decode_hex_escape(&mut chars, 2)?)
+                        .context("Stringdex hexadecimal escape does not represent a byte")?,
+                ),
                 'u' => {
                     let code = Self::decode_hex_escape(&mut chars, 4)?;
-                    if code > u8::MAX.into() {
-                        return Err(anyhow!(
-                            "Stringdex Unicode escape does not represent a byte"
-                        ));
-                    }
-                    output.push(code as u8);
+                    output.push(
+                        u8::try_from(code)
+                            .context("Stringdex Unicode escape does not represent a byte")?,
+                    );
                 }
                 other => {
                     // ECMAScript permits non-escape characters such as \' in
                     // quoted strings. Their value is the escaped character.
-                    let code = other as u32;
-                    if code > u8::MAX.into() {
-                        return Err(anyhow!("Stringdex escape does not represent a byte"));
-                    }
-                    output.push(code as u8);
+                    let code = u32::from(other);
+                    output.push(
+                        u8::try_from(code).context("Stringdex escape does not represent a byte")?,
+                    );
                 }
             }
         }
@@ -934,27 +991,40 @@ impl DocsRsScraper {
             if saw_padding {
                 return Err(anyhow!("Base64 data follows padding"));
             }
-            block[block_len] = character;
-            block_len += 1;
+            let slot = block
+                .get_mut(block_len)
+                .ok_or_else(|| anyhow!("Base64 block exceeds four bytes"))?;
+            *slot = character;
+            block_len = block_len
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Base64 block length overflow"))?;
             if block_len != 4 {
                 continue;
             }
 
             let padding = block.iter().rev().take_while(|byte| **byte == b'=').count();
-            if padding > 2 || block[..4 - padding].contains(&b'=') {
+            let payload_len = 4usize
+                .checked_sub(padding)
+                .ok_or_else(|| anyhow!("Invalid base64 padding"))?;
+            let payload = block
+                .get(..payload_len)
+                .ok_or_else(|| anyhow!("Invalid base64 block length"))?;
+            if padding > 2 || payload.contains(&b'=') {
                 return Err(anyhow!("Invalid base64 padding"));
             }
             let mut value = 0u32;
-            for byte in &block[..4 - padding] {
+            for byte in payload {
                 value = (value << 6) | u32::from(Self::base64_value(*byte)?);
             }
-            value <<= 6 * padding;
-            output.push((value >> 16) as u8);
+            value = value
+                .checked_shl(u32::try_from(6usize.saturating_mul(padding)).unwrap_or(u32::MAX))
+                .ok_or_else(|| anyhow!("Invalid base64 shift"))?;
+            output.push(u8::try_from((value >> 16) & 0xff).context("Invalid base64 byte")?);
             if padding < 2 {
-                output.push((value >> 8) as u8);
+                output.push(u8::try_from((value >> 8) & 0xff).context("Invalid base64 byte")?);
             }
             if padding == 0 {
-                output.push(value as u8);
+                output.push(u8::try_from(value & 0xff).context("Invalid base64 byte")?);
             }
             saw_padding = padding != 0;
             block_len = 0;
@@ -967,15 +1037,27 @@ impl DocsRsScraper {
 
     fn base64_value(byte: u8) -> Result<u8> {
         match byte {
-            b'A'..=b'Z' => Ok(byte - b'A'),
-            b'a'..=b'z' => Ok(byte - b'a' + 26),
-            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'A'..=b'Z' => byte
+                .checked_sub(b'A')
+                .ok_or_else(|| anyhow!("Invalid uppercase base64 byte")),
+            b'a'..=b'z' => byte
+                .checked_sub(b'a')
+                .and_then(|value| value.checked_add(26))
+                .ok_or_else(|| anyhow!("Invalid lowercase base64 byte")),
+            b'0'..=b'9' => byte
+                .checked_sub(b'0')
+                .and_then(|value| value.checked_add(52))
+                .ok_or_else(|| anyhow!("Invalid numeric base64 byte")),
             b'+' => Ok(62),
             b'/' => Ok(63),
             _ => Err(anyhow!("Invalid base64 character")),
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the decoder handles the documented roaring container variants in one parser"
+    )]
     fn decode_roaring_rows(bytes: &[u8]) -> Result<HashSet<usize>> {
         let mut rows = HashSet::new();
         let Some(&header) = bytes.first() else {
@@ -1002,23 +1084,34 @@ impl DocsRsScraper {
             return Ok(rows);
         }
         if header > 0xe0 {
-            let run_count = usize::from(header & 0x0f) + 1;
+            let run_count = usize::from(header & 0x0f).saturating_add(1);
             let records_end = 1usize
                 .checked_add(run_count.saturating_mul(4))
                 .ok_or_else(|| anyhow!("Compact roaring run boundary overflow"))?;
+            let run_lengths_end = records_end
+                .checked_add(run_count.div_ceil(2))
+                .ok_or_else(|| anyhow!("Compact roaring run-length boundary overflow"))?;
             let run_lengths = bytes
-                .get(records_end..records_end + run_count.div_ceil(2))
+                .get(records_end..run_lengths_end)
                 .ok_or_else(|| anyhow!("Compact roaring run lengths are truncated"))?;
             let mut offset = 1usize;
             for run in 0..run_count {
                 let value = usize::from(Self::read_u16(bytes, &mut offset)?);
                 let key = usize::from(Self::read_u16(bytes, &mut offset)?);
+                let packed = *run_lengths
+                    .get(run / 2)
+                    .ok_or_else(|| anyhow!("Compact roaring run length is truncated"))?;
                 let nibble = if run % 2 == 0 {
-                    run_lengths[run / 2] >> 4
+                    packed >> 4
                 } else {
-                    run_lengths[run / 2] & 0x0f
+                    packed & 0x0f
                 };
-                Self::insert_roaring_run(&mut rows, key, value, usize::from(nibble) + 1)?;
+                Self::insert_roaring_run(
+                    &mut rows,
+                    key,
+                    value,
+                    usize::from(nibble).saturating_add(1),
+                )?;
             }
             return Ok(rows);
         }
@@ -1039,7 +1132,9 @@ impl DocsRsScraper {
                             .ok_or_else(|| anyhow!("Compact roaring delta is truncated"))?,
                     ))
                     .ok_or_else(|| anyhow!("Compact roaring delta overflow"))?;
-                offset += 1;
+                offset = offset
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Compact roaring delta offset overflow"))?;
                 Self::insert_roaring_row(&mut rows, entry)?;
             }
             return Ok(rows);
@@ -1071,7 +1166,7 @@ impl DocsRsScraper {
         let has_runs = header == 0x3b;
         let mut offset = if has_runs { 2 } else { 4 };
         let container_count = if has_runs {
-            usize::from(Self::read_u16(bytes, &mut offset)?) + 1
+            usize::from(Self::read_u16(bytes, &mut offset)?).saturating_add(1)
         } else {
             usize::try_from(Self::read_u32(bytes, &mut offset)?)
                 .context("Roaring container count exceeds usize")?
@@ -1081,10 +1176,13 @@ impl DocsRsScraper {
         }
         let run_bitmap = if has_runs {
             let length = container_count.div_ceil(8);
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| anyhow!("Roaring run bitmap boundary overflow"))?;
             let bitmap = bytes
-                .get(offset..offset + length)
+                .get(offset..end)
                 .ok_or_else(|| anyhow!("Roaring run bitmap is truncated"))?;
-            offset += length;
+            offset = end;
             bitmap
         } else {
             &[]
@@ -1093,9 +1191,16 @@ impl DocsRsScraper {
             .checked_mul(4)
             .ok_or_else(|| anyhow!("Roaring key table length overflow"))?;
         let key_cardinalities = bytes
-            .get(offset..offset + key_cardinality_length)
+            .get(
+                offset
+                    ..offset
+                        .checked_add(key_cardinality_length)
+                        .ok_or_else(|| anyhow!("Roaring key table boundary overflow"))?,
+            )
             .ok_or_else(|| anyhow!("Roaring key table is truncated"))?;
-        offset += key_cardinality_length;
+        offset = offset
+            .checked_add(key_cardinality_length)
+            .ok_or_else(|| anyhow!("Roaring key table offset overflow"))?;
 
         let has_offsets = !has_runs || container_count >= 4;
         let offsets = if has_offsets {
@@ -1114,45 +1219,55 @@ impl DocsRsScraper {
         for container in 0..container_count {
             if offsets
                 .as_ref()
-                .is_some_and(|offsets| offsets[container] != offset)
+                .is_some_and(|offsets| offsets.get(container).is_none_or(|value| *value != offset))
             {
                 return Err(anyhow!(
                     "Roaring container {container} has an invalid offset"
                 ));
             }
-            let base = container * 4;
-            let key = usize::from(u16::from_le_bytes([
-                key_cardinalities[base],
-                key_cardinalities[base + 1],
-            ]));
-            let cardinality = usize::from(u16::from_le_bytes([
-                key_cardinalities[base + 2],
-                key_cardinalities[base + 3],
-            ])) + 1;
+            let base = container
+                .checked_mul(4)
+                .ok_or_else(|| anyhow!("Roaring key table index overflow"))?;
+            let record: [u8; 4] = key_cardinalities
+                .get(base..base.saturating_add(4))
+                .ok_or_else(|| anyhow!("Roaring key table record is truncated"))?
+                .try_into()
+                .context("Roaring key table record has invalid length")?;
+            let key = usize::from(u16::from_le_bytes([record[0], record[1]]));
+            let cardinality =
+                usize::from(u16::from_le_bytes([record[2], record[3]])).saturating_add(1);
             let container_start = key
                 .checked_shl(16)
                 .ok_or_else(|| anyhow!("Roaring container key overflow"))?;
             if container_start >= MAX_RUSTDOC_ITEMS {
                 return Err(anyhow!(
-                    "Roaring bitmap row exceeds the {}-item bound",
-                    MAX_RUSTDOC_ITEMS
+                    "Roaring bitmap row exceeds the {MAX_RUSTDOC_ITEMS}-item bound"
                 ));
             }
-            let is_run = has_runs && run_bitmap[container / 8] & (1 << (container % 8)) != 0;
+            let is_run = has_runs
+                && run_bitmap
+                    .get(container / 8)
+                    .is_some_and(|byte| byte & (1 << (container % 8)) != 0);
             if is_run {
                 let run_count = usize::from(Self::read_u16(bytes, &mut offset)?);
                 for _ in 0..run_count {
                     let start = usize::from(Self::read_u16(bytes, &mut offset)?);
-                    let length = usize::from(Self::read_u16(bytes, &mut offset)?) + 1;
+                    let length = usize::from(Self::read_u16(bytes, &mut offset)?).saturating_add(1);
                     Self::insert_roaring_run(&mut rows, key, start, length)?;
                 }
             } else if cardinality >= 4096 {
+                let end = offset
+                    .checked_add(8192)
+                    .ok_or_else(|| anyhow!("Roaring bitset boundary overflow"))?;
                 let bitset = bytes
-                    .get(offset..offset + 8192)
+                    .get(offset..end)
                     .ok_or_else(|| anyhow!("Roaring bitset container is truncated"))?;
-                offset += 8192;
+                offset = end;
                 for value in 0..65_536usize {
-                    if bitset[value / 8] & (1 << (value % 8)) != 0 {
+                    if bitset
+                        .get(value / 8)
+                        .is_some_and(|byte| byte & (1 << (value % 8)) != 0)
+                    {
                         Self::insert_roaring_row(&mut rows, container_start | value)?;
                     }
                 }
@@ -1167,25 +1282,40 @@ impl DocsRsScraper {
     }
 
     fn read_u16(bytes: &[u8], offset: &mut usize) -> Result<u16> {
+        let end = offset
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("Roaring bitmap offset overflow"))?;
         let value = bytes
-            .get(*offset..*offset + 2)
+            .get(*offset..end)
             .ok_or_else(|| anyhow!("Roaring bitmap is truncated"))?;
-        *offset += 2;
-        Ok(u16::from_le_bytes([value[0], value[1]]))
+        *offset = end;
+        let value: [u8; 2] = value
+            .try_into()
+            .context("Roaring u16 entry has invalid length")?;
+        Ok(u16::from_le_bytes(value))
     }
 
     fn read_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| anyhow!("Roaring bitmap offset overflow"))?;
         let value = bytes
-            .get(*offset..*offset + 4)
+            .get(*offset..end)
             .ok_or_else(|| anyhow!("Roaring bitmap is truncated"))?;
-        *offset += 4;
-        Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+        *offset = end;
+        let value: [u8; 4] = value
+            .try_into()
+            .context("Roaring u32 entry has invalid length")?;
+        Ok(u32::from_le_bytes(value))
     }
 
     fn read_u32_entry(bytes: &[u8], offset: &mut usize) -> Result<usize> {
         let value = usize::from(Self::read_u16(bytes, offset)?);
         let key = usize::from(Self::read_u16(bytes, offset)?);
-        Ok((key << 16) | value)
+        Ok(key
+            .checked_shl(16)
+            .ok_or_else(|| anyhow!("Roaring entry key overflow"))?
+            | value)
     }
 
     fn insert_roaring_run(
@@ -1210,31 +1340,24 @@ impl DocsRsScraper {
     fn insert_roaring_row(rows: &mut HashSet<usize>, row: usize) -> Result<()> {
         if row >= MAX_RUSTDOC_ITEMS {
             return Err(anyhow!(
-                "Roaring bitmap row exceeds the {}-item bound",
-                MAX_RUSTDOC_ITEMS
+                "Roaring bitmap row exceeds the {MAX_RUSTDOC_ITEMS}-item bound"
             ));
         }
         rows.insert(row);
         Ok(())
     }
 
-    fn parse_all_items(
-        &self,
-        html: &str,
-        crate_name: &str,
-        version: &str,
-    ) -> Result<SearchIndexData> {
+    fn parse_all_items(html: &str, crate_name: &str, version: &str) -> Result<SearchIndexData> {
         let document = Html::parse_document(html);
-        let selector =
-            Selector::parse("ul.all-items li a").expect("valid rustdoc all-items selector");
+        let selector = Selector::parse("ul.all-items li a")
+            .map_err(|error| anyhow!("Invalid rustdoc all-items selector: {error}"))?;
         let mut items = Vec::new();
         let mut paths = HashSet::new();
 
         for link in document.select(&selector) {
             if items.len() >= MAX_RUSTDOC_ITEMS {
                 return Err(anyhow!(
-                    "Rustdoc item catalogue exceeds {} entries",
-                    MAX_RUSTDOC_ITEMS
+                    "Rustdoc item catalogue exceeds {MAX_RUSTDOC_ITEMS} entries"
                 ));
             }
             let Some(href) = link.value().attr("href") else {
@@ -1301,18 +1424,20 @@ impl DocsRsScraper {
         }
         filename
             .split_once('.')
-            .map(|(kind, _)| match kind {
+            .map_or("unknown", |(kind, _)| match kind {
                 "fn" => "function",
                 "mod" => "module",
                 "type" => "type_def",
                 "constant" => "constant",
                 other => other,
             })
-            .unwrap_or("unknown")
             .to_string()
     }
 
     /// Check if documentation exists for a crate version
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn check_docs_available(&self, crate_name: &str, version: &str) -> Result<bool> {
         let url = format!(
             "{}/{}/{}/{}/",
@@ -1322,10 +1447,12 @@ impl DocsRsScraper {
             crate_name.replace('-', "_")
         );
 
-        match self.client.head(&url).send().await {
-            Ok(response) => Ok(response.status().is_success()),
-            Err(_) => Ok(false),
-        }
+        Ok(self
+            .client
+            .head(&url)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success()))
     }
 
     /// Try to find the correct URL by checking multiple patterns
@@ -1339,8 +1466,13 @@ impl DocsRsScraper {
         let all_items_url = crate_root_url
             .join("all.html")
             .context("Invalid rustdoc all-items URL")?;
-        if let Ok(all_items_html) = self.fetch_html(all_items_url.as_str()).await {
-            if let Some(item_href) = self.find_item_href(&all_items_html, crate_name, item_path) {
+        let all_items_html = self.fetch_html(all_items_url.as_str()).await.ok();
+        debug!(
+            all_items_available = all_items_html.is_some(),
+            "Fetched rustdoc all-items catalogue"
+        );
+        if let Some(all_items_html) = all_items_html.as_deref() {
+            if let Some(item_href) = Self::find_item_href(all_items_html, crate_name, item_path) {
                 let item_url = crate_root_url
                     .join(&item_href)
                     .context("Invalid item URL in rustdoc all-items catalogue")?;
@@ -1356,27 +1488,50 @@ impl DocsRsScraper {
         }
 
         // Skip the crate name if it's the first component
-        let start_index = if path_parts.first() == Some(&crate_name) {
-            1
-        } else {
-            0
-        };
-        let relevant_parts = &path_parts[start_index..];
+        let start_index = usize::from(path_parts.first() == Some(&crate_name));
+        let relevant_parts = path_parts.get(start_index..).unwrap_or_default();
 
         if relevant_parts.is_empty() {
             return Err(anyhow!("No item name found in path"));
         }
 
-        let item_name = relevant_parts.last().unwrap();
-        let module_path = if relevant_parts.len() > 1 {
-            relevant_parts[..relevant_parts.len() - 1].join("/")
-        } else {
-            String::new()
-        };
+        let (item_name, modules) = relevant_parts
+            .split_last()
+            .ok_or_else(|| anyhow!("No item name found in path"))?;
 
+        if let Some(url) = self
+            .discover_associated_item_url(
+                &crate_root_url,
+                all_items_html.as_deref(),
+                crate_name,
+                item_path,
+                item_name,
+                modules,
+            )
+            .await?
+        {
+            return Ok(url);
+        }
+
+        self.discover_standalone_item_url(
+            crate_name,
+            version,
+            item_path,
+            item_name,
+            &modules.join("/"),
+        )
+        .await
+    }
+
+    async fn discover_standalone_item_url(
+        &self,
+        crate_name: &str,
+        version: &str,
+        item_path: &str,
+        item_name: &str,
+        module_path: &str,
+    ) -> Result<String> {
         let crate_name_underscore = crate_name.replace('-', "_");
-
-        // Try different type prefixes in order of likelihood
         let type_prefixes = [
             "struct", "fn", "trait", "enum", "type", "macro", "constant", "static", "mod", "union",
         ];
@@ -1400,30 +1555,19 @@ impl DocsRsScraper {
                     file_name
                 )
             };
-
-            // Check if this URL exists with timeout
             match tokio::time::timeout(Duration::from_secs(5), self.client.head(&url).send()).await
             {
                 Ok(Ok(response)) if response.status().is_success() => {
                     debug!("Found valid URL: {}", url);
                     return Ok(url);
                 }
-                Ok(Ok(_)) => {
-                    debug!("Non-success status for URL: {}", url);
-                    continue;
-                }
+                Ok(Ok(_)) => debug!("Non-success status for URL: {}", url),
                 Ok(Err(e)) => {
                     debug!("Network error for {}: {}", url, e);
-                    continue;
                 }
-                Err(_) => {
-                    debug!("Timeout for URL: {}", url);
-                    continue;
-                }
+                Err(_) => debug!("Timeout for URL: {}", url),
             }
         }
-
-        // Fallback - try without type prefix
         let url = if module_path.is_empty() {
             format!(
                 "{}/{}/{}/{}/{}.html",
@@ -1443,12 +1587,49 @@ impl DocsRsScraper {
                 response.status(),
                 url
             )),
-            Ok(Err(e)) => Err(anyhow!("Network error for fallback URL {}: {}", url, e)),
+            Ok(Err(e)) => Err(anyhow!("Network error for fallback URL {url}: {e}")),
             Err(_) => Err(anyhow!(
-                "Timeout checking fallback URL for item: {}",
-                item_path
+                "Timeout checking fallback URL for item: {item_path}"
             )),
         }
+    }
+
+    async fn discover_associated_item_url(
+        &self,
+        crate_root_url: &Url,
+        all_items_html: Option<&str>,
+        crate_name: &str,
+        item_path: &str,
+        item_name: &str,
+        parent_parts: &[&str],
+    ) -> Result<Option<String>> {
+        let Some(all_items_html) = all_items_html.filter(|_| !parent_parts.is_empty()) else {
+            return Ok(None);
+        };
+        let parent_path = parent_parts.join("::");
+        debug!(%parent_path, "Looking up possible associated-item parent");
+        let Some(parent_href) = Self::find_item_href(all_items_html, crate_name, &parent_path)
+        else {
+            return Ok(None);
+        };
+        debug!(%parent_href, "Found possible associated-item parent");
+
+        let mut parent_url = crate_root_url
+            .join(&parent_href)
+            .context("Invalid parent URL in rustdoc all-items catalogue")?;
+        self.ensure_docs_rs_url(&parent_url)?;
+        let parent_html = self
+            .fetch_html(parent_url.as_str())
+            .await
+            .with_context(|| {
+                format!("Failed to inspect parent documentation page for {item_path}")
+            })?;
+        let parent_document = Html::parse_document(&parent_html);
+        let Some(anchor) = Self::find_associated_item_anchor(&parent_document, item_name) else {
+            return Ok(None);
+        };
+        parent_url.set_fragment(Some(&anchor));
+        Ok(Some(parent_url.to_string()))
     }
 
     /// Fetch HTML content from a URL with retries
@@ -1460,18 +1641,15 @@ impl DocsRsScraper {
     async fn fetch_text(&self, url: &str) -> Result<String> {
         let mut last_error = None;
 
-        for attempt in 1..=2 {
+        for attempt in 1_u64..=2 {
             match tokio::time::timeout(Duration::from_secs(10), self.client.get(url).send()).await {
                 Ok(Ok(response)) => {
                     if response.status().is_success() {
-                        if response
-                            .content_length()
-                            .is_some_and(|length| length > MAX_RUSTDOC_RESOURCE_BYTES as u64)
-                        {
+                        if response.content_length().is_some_and(|length| {
+                            length > u64::try_from(MAX_RUSTDOC_RESOURCE_BYTES).unwrap_or(u64::MAX)
+                        }) {
                             return Err(anyhow!(
-                                "Rustdoc response exceeds {} bytes: {}",
-                                MAX_RUSTDOC_RESOURCE_BYTES,
-                                url
+                                "Rustdoc response exceeds {MAX_RUSTDOC_RESOURCE_BYTES} bytes: {url}"
                             ));
                         }
                         match tokio::time::timeout(Duration::from_secs(10), response.bytes()).await
@@ -1485,9 +1663,7 @@ impl DocsRsScraper {
                             }
                             Ok(Ok(_)) => {
                                 return Err(anyhow!(
-                                    "Rustdoc response exceeds {} bytes: {}",
-                                    MAX_RUSTDOC_RESOURCE_BYTES,
-                                    url
+                                    "Rustdoc response exceeds {MAX_RUSTDOC_RESOURCE_BYTES} bytes: {url}"
                                 ));
                             }
                             Ok(Err(e)) => {
@@ -1500,7 +1676,7 @@ impl DocsRsScraper {
                             }
                         }
                     } else if response.status().as_u16() == 404 {
-                        return Err(anyhow!("Documentation not found: {}", url));
+                        return Err(anyhow!("Documentation not found: {url}"));
                     } else {
                         last_error = Some(anyhow!("HTTP error: {}", response.status()));
                         warn!("HTTP error on attempt {}: {}", attempt, response.status());
@@ -1517,25 +1693,19 @@ impl DocsRsScraper {
             }
 
             if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                tokio::time::sleep(Duration::from_millis(500_u64.saturating_mul(attempt))).await;
             }
         }
 
-        Err(last_error.unwrap_or_else(|| anyhow!("Failed to fetch from {}", url)))
+        Err(last_error.unwrap_or_else(|| anyhow!("Failed to fetch from {url}")))
     }
 
-    fn find_item_href(
-        &self,
-        all_items_html: &str,
-        crate_name: &str,
-        item_path: &str,
-    ) -> Option<String> {
+    fn find_item_href(all_items_html: &str, crate_name: &str, item_path: &str) -> Option<String> {
         let requested = item_path
             .strip_prefix(&format!("{crate_name}::"))
             .unwrap_or(item_path);
         let document = Html::parse_document(all_items_html);
-        let selector =
-            Selector::parse("ul.all-items li a").expect("valid rustdoc all-items selector");
+        let selector = Selector::parse("ul.all-items li a").ok()?;
         document.select(&selector).find_map(|link| {
             let label = link.text().collect::<String>();
             if label.trim() != requested {
@@ -1552,44 +1722,128 @@ impl DocsRsScraper {
         })
     }
 
+    fn find_associated_item_anchor(document: &Html, item_name: &str) -> Option<String> {
+        const ASSOCIATED_ITEM_PREFIXES: [&str; 6] = [
+            "method",
+            "tymethod",
+            "associatedtype",
+            "associatedconstant",
+            "variant",
+            "structfield",
+        ];
+
+        let selector = Selector::parse("section[id]").ok()?;
+        document.select(&selector).find_map(|section| {
+            let anchor = section.value().attr("id")?;
+            let (prefix, anchored_name) = anchor.split_once('.')?;
+            if ASSOCIATED_ITEM_PREFIXES.contains(&prefix)
+                && (anchored_name == item_name
+                    || anchored_name
+                        .strip_prefix(item_name)
+                        .is_some_and(|suffix| suffix.starts_with('-')))
+            {
+                Some(anchor.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn associated_item_section<'a>(document: &'a Html, anchor: &str) -> Result<ElementRef<'a>> {
+        let selector = Selector::parse("section[id]")
+            .map_err(|error| anyhow!("Invalid associated-item selector: {error}"))?;
+        document
+            .select(&selector)
+            .find(|section| section.value().attr("id") == Some(anchor))
+            .ok_or_else(|| anyhow!("Rustdoc page has no associated-item section #{anchor}"))
+    }
+
     /// Parse item documentation from HTML document
-    fn parse_item_documentation(&self, document: &Html, item_path: &str) -> Result<ItemDoc> {
+    #[cfg(test)]
+    fn parse_item_documentation(document: &Html, item_path: &str) -> Result<ItemDoc> {
+        Self::parse_item_documentation_at(document, item_path, None)
+    }
+
+    fn parse_item_documentation_at(
+        document: &Html,
+        item_path: &str,
+        associated_anchor: Option<&str>,
+    ) -> Result<ItemDoc> {
         // Define CSS selectors for different parts of the documentation
-        let docblock_selector = Selector::parse("main .docblock").unwrap();
-        let signature_selector = Selector::parse(".item-decl code, .code-header").unwrap();
-        let source_link_selector = Selector::parse("a.src, a.src-link").unwrap();
+        let docblock_selector = Selector::parse("main .docblock")
+            .map_err(|error| anyhow!("Invalid rustdoc docblock selector: {error}"))?;
+        let signature_selector = Selector::parse(".item-decl code, .code-header")
+            .map_err(|error| anyhow!("Invalid rustdoc signature selector: {error}"))?;
+        let source_link_selector = Selector::parse("a.src, a.src-link")
+            .map_err(|error| anyhow!("Invalid rustdoc source-link selector: {error}"))?;
 
-        // Extract the main documentation content
-        let rendered_markdown = document
-            .select(&docblock_selector)
-            .next()
-            .map(|elem| elem.inner_html())
-            .unwrap_or_else(|| "No documentation available.".to_string());
-
-        // Extract the signature/declaration
-        let signature = document
-            .select(&signature_selector)
-            .next()
-            .map(|elem| elem.text().collect::<Vec<_>>().join(" ").trim().to_string());
-
-        // Extract source location if available
-        let source_location = document
-            .select(&source_link_selector)
-            .next()
-            .and_then(|elem| elem.value().attr("href"))
-            .and_then(|href| self.parse_source_location(href).ok());
-
-        // Determine the item kind from the page structure
-        let kind = self.extract_item_kind(document, item_path);
-
-        // Extract visibility information
-        let visibility = self.extract_visibility(document);
-
-        // Extract attributes
-        let attributes = self.extract_attributes(document);
-
-        // Extract examples from documentation
-        let examples = self.extract_examples(document);
+        let (rendered_markdown, signature, source_location, kind, visibility, attributes, examples) =
+            if let Some(anchor) = associated_anchor {
+                let section = Self::associated_item_section(document, anchor)?;
+                let details = section
+                    .ancestors()
+                    .filter_map(ElementRef::wrap)
+                    .find(|ancestor| ancestor.value().name() == "details")
+                    .ok_or_else(|| {
+                        anyhow!("Rustdoc associated-item section #{anchor} has no details block")
+                    })?;
+                let rendered_markdown = details.select(&docblock_selector).next().map_or_else(
+                    || "No documentation available.".to_string(),
+                    |element| element.inner_html(),
+                );
+                let signature = section
+                    .select(&signature_selector)
+                    .next()
+                    .map(Self::normalized_element_text);
+                let source_location = section
+                    .select(&source_link_selector)
+                    .next()
+                    .and_then(|element| element.value().attr("href"))
+                    .and_then(|href| Self::parse_source_location(href).ok());
+                let kind = Self::associated_item_kind(anchor).to_string();
+                let visibility = if signature
+                    .as_deref()
+                    .is_some_and(|declaration| declaration.contains("pub"))
+                {
+                    "public"
+                } else {
+                    "private"
+                }
+                .to_string();
+                let examples = Self::extract_examples_from(details)?;
+                (
+                    rendered_markdown,
+                    signature,
+                    source_location,
+                    kind,
+                    visibility,
+                    Vec::new(),
+                    examples,
+                )
+            } else {
+                let rendered_markdown = document.select(&docblock_selector).next().map_or_else(
+                    || "No documentation available.".to_string(),
+                    |element| element.inner_html(),
+                );
+                let signature = document
+                    .select(&signature_selector)
+                    .next()
+                    .map(Self::normalized_element_text);
+                let source_location = document
+                    .select(&source_link_selector)
+                    .next()
+                    .and_then(|element| element.value().attr("href"))
+                    .and_then(|href| Self::parse_source_location(href).ok());
+                (
+                    rendered_markdown,
+                    signature,
+                    source_location,
+                    Self::extract_item_kind(document, item_path)?,
+                    Self::extract_visibility(document)?,
+                    Self::extract_attributes(document)?,
+                    Self::extract_examples(document)?,
+                )
+            };
 
         Ok(ItemDoc {
             path: item_path.to_string(),
@@ -1604,9 +1858,38 @@ impl DocsRsScraper {
         })
     }
 
+    fn associated_item_kind(anchor: &str) -> &'static str {
+        match anchor.split_once('.').map(|(prefix, _)| prefix) {
+            Some("method" | "tymethod") => "method",
+            Some("associatedtype") => "assoc_type",
+            Some("associatedconstant") => "assoc_const",
+            Some("variant") => "variant",
+            Some("structfield") => "structfield",
+            _ => "unknown",
+        }
+    }
+
+    fn normalized_element_text(element: ElementRef<'_>) -> String {
+        element
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn extract_examples_from(container: ElementRef<'_>) -> Result<Vec<String>> {
+        let example_selector = Selector::parse(".docblock pre code")
+            .map_err(|error| anyhow!("Invalid rustdoc example selector: {error}"))?;
+        Ok(container
+            .select(&example_selector)
+            .map(|example| example.text().collect::<String>())
+            .filter(|example| !example.trim().is_empty())
+            .collect())
+    }
+
     /// Parse search index JavaScript content
     fn parse_search_index(
-        &self,
         js_content: &str,
         crate_name: &str,
         version: &str,
@@ -1650,27 +1933,26 @@ impl DocsRsScraper {
                 }
             }
             Err(anyhow!(
-                "Crate data not found in parsed search index object (keys tried: {:?})",
-                candidate_keys
+                "Crate data not found in parsed search index object (keys tried: {candidate_keys:?})"
             ))
         };
 
         // 1. Regex-based captures (non-greedy with manual brace balance after initial '{').
         let regex_patterns = [
-            r#"(?s)searchIndex\s*=\s*(\{.*\});"#,
-            r#"(?s)var\s+searchIndex\s*=\s*(\{.*\});"#,
-            r#"(?s)self\.searchIndex\s*=\s*(\{.*\});"#,
-            r#"(?s)window\.searchIndex\s*=\s*(\{.*\});"#,
+            r"(?s)searchIndex\s*=\s*(\{.*\});",
+            r"(?s)var\s+searchIndex\s*=\s*(\{.*\});",
+            r"(?s)self\.searchIndex\s*=\s*(\{.*\});",
+            r"(?s)window\.searchIndex\s*=\s*(\{.*\});",
         ];
 
         for pat in regex_patterns {
             if let Ok(re) = Regex::new(pat) {
                 if let Some(caps) = re.captures(js_content) {
-                    let blob = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let blob = caps.get(1).map_or("", |m| m.as_str());
                     // Perform brace balance to trim trailing over-capture.
                     if let Some(json_balanced) = Self::balanced_brace_slice(blob) {
                         if let Ok((json_data, crate_data)) = try_parse(&json_balanced) {
-                            return self.build_search_index(
+                            return Self::build_search_index(
                                 crate_name,
                                 version,
                                 &crate_data,
@@ -1687,8 +1969,10 @@ impl DocsRsScraper {
         for key in candidate_keys {
             if let Some(pos) = js_content.find(&format!("\"{key}\"")) {
                 // Backtrack to nearest '{'
-                if let Some(start) = js_content[..pos].rfind('{') {
-                    if let Some(json_balanced) = Self::balanced_brace_slice(&js_content[start..]) {
+                if let Some(start) = js_content.get(..pos).and_then(|prefix| prefix.rfind('{')) {
+                    if let Some(json_balanced) =
+                        js_content.get(start..).and_then(Self::balanced_brace_slice)
+                    {
                         fallback_extracted = Some(json_balanced);
                         break;
                     }
@@ -1698,13 +1982,12 @@ impl DocsRsScraper {
 
         if let Some(json_blob) = fallback_extracted {
             if let Ok((json_data, crate_data)) = try_parse(&json_blob) {
-                return self.build_search_index(crate_name, version, &crate_data, &json_data);
+                return Self::build_search_index(crate_name, version, &crate_data, &json_data);
             }
         }
 
         Err(anyhow!(
-            "Unable to extract or parse search index for crate '{}'",
-            crate_name
+            "Unable to extract or parse search index for crate '{crate_name}'"
         ))
     }
 
@@ -1716,15 +1999,17 @@ impl DocsRsScraper {
         let mut started = false;
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'{' {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 started = true;
             } else if b == b'}' {
                 if depth == 0 {
                     return None;
                 }
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(String::from_utf8_lossy(&bytes[..=i]).to_string());
+                    return bytes
+                        .get(..=i)
+                        .map(|slice| String::from_utf8_lossy(slice).to_string());
                 }
             }
         }
@@ -1735,9 +2020,8 @@ impl DocsRsScraper {
         }
     }
 
-    /// Build the strongly typed SearchIndexData from the extracted JSON subtree.
+    /// Build the strongly typed `SearchIndexData` from the extracted JSON subtree.
     fn build_search_index(
-        &self,
         crate_name: &str,
         version: &str,
         crate_data: &serde_json::Value,
@@ -1756,16 +2040,33 @@ impl DocsRsScraper {
         for item_value in items_array {
             if let Some(item_array) = item_value.as_array() {
                 if item_array.len() >= 4 {
-                    let kind = self.kind_id_to_string(item_array[0].as_u64().unwrap_or(0) as usize);
-                    let name = item_array[1].as_str().unwrap_or("").to_string();
-                    let path = item_array[2].as_str().unwrap_or("").to_string();
-                    let description = item_array[3].as_str().unwrap_or("").to_string();
+                    let kind_id = item_array
+                        .first()
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or_default();
+                    let kind = Self::kind_id_to_string(kind_id);
+                    let name = item_array
+                        .get(1)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let path = item_array
+                        .get(2)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let description = item_array
+                        .get(3)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
                     let parent_index = item_array
                         .get(4)
                         .and_then(|v| v.as_array())
                         .and_then(|arr| arr.first())
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize);
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok());
 
                     items.push(SearchIndexItem {
                         name,
@@ -1797,7 +2098,7 @@ impl DocsRsScraper {
     }
 
     /// Convert kind ID to string representation
-    fn kind_id_to_string(&self, kind_id: usize) -> String {
+    fn kind_id_to_string(kind_id: usize) -> String {
         match kind_id {
             0 => "module".to_string(),
             1 => "extern_crate".to_string(),
@@ -1830,56 +2131,59 @@ impl DocsRsScraper {
     }
 
     /// Extract item kind from HTML document
-    fn extract_item_kind(&self, document: &Html, _item_path: &str) -> String {
+    fn extract_item_kind(document: &Html, _item_path: &str) -> Result<String> {
         // Look for indicators in the HTML structure
-        let title_selector = Selector::parse(".main-heading h1, h1.main-heading").unwrap();
+        let title_selector = Selector::parse(".main-heading h1, h1.main-heading")
+            .map_err(|error| anyhow!("Invalid rustdoc title selector: {error}"))?;
 
         if let Some(title_elem) = document.select(&title_selector).next() {
             let title_text = title_elem.text().collect::<String>();
 
             if title_text.contains("Struct") {
-                return "struct".to_string();
+                return Ok("struct".to_string());
             } else if title_text.contains("Enum") {
-                return "enum".to_string();
+                return Ok("enum".to_string());
             } else if title_text.contains("Trait") {
-                return "trait".to_string();
+                return Ok("trait".to_string());
             } else if title_text.contains("Function") {
-                return "function".to_string();
+                return Ok("function".to_string());
             } else if title_text.contains("Module") {
-                return "module".to_string();
+                return Ok("module".to_string());
             } else if title_text.contains("Constant") {
-                return "constant".to_string();
+                return Ok("constant".to_string());
             } else if title_text.contains("Type") {
-                return "type_def".to_string();
+                return Ok("type_def".to_string());
             } else if title_text.contains("Macro") {
-                return "macro".to_string();
+                return Ok("macro".to_string());
             }
         }
 
-        "unknown".to_string()
+        Ok("unknown".to_string())
     }
 
     /// Extract visibility information from HTML document
-    fn extract_visibility(&self, document: &Html) -> String {
-        let code_header_selector = Selector::parse(".item-decl code, .code-header").unwrap();
+    fn extract_visibility(document: &Html) -> Result<String> {
+        let code_header_selector = Selector::parse(".item-decl code, .code-header")
+            .map_err(|error| anyhow!("Invalid rustdoc visibility selector: {error}"))?;
 
         if let Some(header_elem) = document.select(&code_header_selector).next() {
             let header_text = header_elem.text().collect::<String>();
 
             if header_text.contains("pub") {
-                return "public".to_string();
+                return Ok("public".to_string());
             }
         }
 
-        "private".to_string()
+        Ok("private".to_string())
     }
 
     /// Extract attributes from HTML document
-    fn extract_attributes(&self, document: &Html) -> Vec<String> {
+    fn extract_attributes(document: &Html) -> Result<Vec<String>> {
         let mut attributes = Vec::new();
 
         // Look for attribute annotations in the code header
-        let code_header_selector = Selector::parse(".item-decl code, .code-header").unwrap();
+        let code_header_selector = Selector::parse(".item-decl code, .code-header")
+            .map_err(|error| anyhow!("Invalid rustdoc attribute selector: {error}"))?;
 
         if let Some(header_elem) = document.select(&code_header_selector).next() {
             let header_text = header_elem.inner_html();
@@ -1896,14 +2200,15 @@ impl DocsRsScraper {
             }
         }
 
-        attributes
+        Ok(attributes)
     }
 
     /// Extract code examples from documentation
-    fn extract_examples(&self, document: &Html) -> Vec<String> {
+    fn extract_examples(document: &Html) -> Result<Vec<String>> {
         let mut examples = Vec::new();
 
-        let example_selector = Selector::parse(".docblock pre code").unwrap();
+        let example_selector = Selector::parse(".docblock pre code")
+            .map_err(|error| anyhow!("Invalid rustdoc example selector: {error}"))?;
 
         for example_elem in document.select(&example_selector) {
             let example_text = example_elem.text().collect::<String>();
@@ -1912,32 +2217,37 @@ impl DocsRsScraper {
             }
         }
 
-        examples
+        Ok(examples)
     }
 
     /// Parse source location from source link href
-    fn parse_source_location(&self, href: &str) -> Result<SourceLocation> {
+    fn parse_source_location(href: &str) -> Result<SourceLocation> {
         // Source links are typically in format: /src/crate/path/file.rs.html#L123-456
 
         // Extract the file path
-        let file_start = href.find("/src/").unwrap_or(0) + 5;
-        let file_end = href.find(".html").unwrap_or(href.len());
-        let file_path = &href[file_start..file_end];
+        let file_start = href
+            .find("/src/")
+            .and_then(|start| start.checked_add("/src/".len()))
+            .ok_or_else(|| anyhow!("Rustdoc source link has no /src/ path"))?;
+        let file_end = href
+            .find(".html")
+            .filter(|end| *end >= file_start)
+            .ok_or_else(|| anyhow!("Rustdoc source link has no .html suffix"))?;
+        let file_path = href
+            .get(file_start..file_end)
+            .ok_or_else(|| anyhow!("Rustdoc source path has invalid byte boundaries"))?;
 
         // Extract line numbers from fragment
         let mut line = 1u32;
         let mut end_line = None;
 
-        if let Some(fragment_start) = href.find('#') {
-            let fragment = &href[fragment_start + 1..];
+        if let Some((_, fragment)) = href.split_once('#') {
             let line_part = fragment.strip_prefix('L').unwrap_or(fragment);
-            if let Some(dash_pos) = line_part.find('-') {
+            if let Some((start_text, end_text)) = line_part.split_once('-') {
                 // Ranges appear as either L123-456 or 123-456.
-                if let Ok(start) = line_part[..dash_pos].parse::<u32>() {
+                if let Ok(start) = start_text.parse::<u32>() {
                     line = start;
-                    let end = line_part[dash_pos + 1..]
-                        .strip_prefix('L')
-                        .unwrap_or(&line_part[dash_pos + 1..]);
+                    let end = end_text.strip_prefix('L').unwrap_or(end_text);
                     if let Ok(end) = end.parse::<u32>() {
                         end_line = Some(end);
                     }
@@ -1960,15 +2270,14 @@ impl DocsRsScraper {
     }
 
     fn parse_source_snippet(
-        &self,
         source_html: &str,
         location: &SourceLocation,
         context_lines: u32,
         item_path: &str,
     ) -> Result<SourceSnippet> {
         let document = Html::parse_document(source_html);
-        let code_selector =
-            Selector::parse("pre.rust code").expect("valid rustdoc source selector");
+        let code_selector = Selector::parse("pre.rust code")
+            .map_err(|error| anyhow!("Invalid rustdoc source selector: {error}"))?;
         let code = document
             .select(&code_selector)
             .next()
@@ -1991,14 +2300,8 @@ impl DocsRsScraper {
             ));
         }
 
-        let actual_start = selected
-            .first()
-            .map(|(number, _)| *number)
-            .unwrap_or(line_start);
-        let actual_end = selected
-            .last()
-            .map(|(number, _)| *number)
-            .unwrap_or(line_end);
+        let actual_start = selected.first().map_or(line_start, |(number, _)| *number);
+        let actual_end = selected.last().map_or(line_end, |(number, _)| *number);
         let code = selected
             .into_iter()
             .map(|(_, source)| source.as_str())
@@ -2065,52 +2368,46 @@ impl DocsRsScraper {
     }
 }
 
-impl Default for DocsRsScraper {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
-    const CURRENT_CRATE_HTML: &str =
-        include_str!("../../tests/fixtures/rustdoc/current/crate.html");
-    const CURRENT_ROOT_JS: &str = include_str!("../../tests/fixtures/rustdoc/current/root.js");
-    const CURRENT_NAME_JS: &str = include_str!("../../tests/fixtures/rustdoc/current/name.js");
-    const CURRENT_PATH_JS: &str = include_str!("../../tests/fixtures/rustdoc/current/path.js");
-    const CURRENT_ENTRY_JS: &str = include_str!("../../tests/fixtures/rustdoc/current/entry.js");
-    const CURRENT_DESC_JS: &str = include_str!("../../tests/fixtures/rustdoc/current/desc.js");
-    const CURRENT_ALL_HTML: &str = include_str!("../../tests/fixtures/rustdoc/current/all.html");
-    const CURRENT_ITEM_HTML: &str = include_str!("../../tests/fixtures/rustdoc/current/item.html");
-    const CURRENT_SOURCE_HTML: &str =
-        include_str!("../../tests/fixtures/rustdoc/current/source.html");
-    const LEGACY_SEARCH_INDEX: &str =
-        include_str!("../../tests/fixtures/rustdoc/legacy/search-index.js");
+    const CURRENT_CRATE_HTML: &str = include_str!("fixtures/rustdoc/current/crate.html");
+    const CURRENT_ROOT_JS: &str = include_str!("fixtures/rustdoc/current/root.js");
+    const CURRENT_NAME_JS: &str = include_str!("fixtures/rustdoc/current/name.js");
+    const CURRENT_PATH_JS: &str = include_str!("fixtures/rustdoc/current/path.js");
+    const CURRENT_ENTRY_JS: &str = include_str!("fixtures/rustdoc/current/entry.js");
+    const CURRENT_DESC_JS: &str = include_str!("fixtures/rustdoc/current/desc.js");
+    const CURRENT_ALL_HTML: &str = include_str!("fixtures/rustdoc/current/all.html");
+    const CURRENT_ITEM_HTML: &str = include_str!("fixtures/rustdoc/current/item.html");
+    const CURRENT_SOURCE_HTML: &str = include_str!("fixtures/rustdoc/current/source.html");
+    const LEGACY_SEARCH_INDEX: &str = include_str!("fixtures/rustdoc/legacy/search-index.js");
 
     #[test]
     fn test_scraper_creation() {
-        let _scraper = DocsRsScraper::new();
+        let _scraper = DocsRsScraper::new().unwrap();
         // Just verify we can create the scraper without panicking
     }
 
     #[test]
     fn test_kind_id_conversion() {
-        let scraper = DocsRsScraper::new();
-
-        assert_eq!(scraper.kind_id_to_string(3), "struct");
-        assert_eq!(scraper.kind_id_to_string(5), "function");
-        assert_eq!(scraper.kind_id_to_string(8), "trait");
-        assert_eq!(scraper.kind_id_to_string(999), "unknown_999");
+        assert_eq!(DocsRsScraper::kind_id_to_string(3), "struct");
+        assert_eq!(DocsRsScraper::kind_id_to_string(5), "function");
+        assert_eq!(DocsRsScraper::kind_id_to_string(8), "trait");
+        assert_eq!(DocsRsScraper::kind_id_to_string(999), "unknown_999");
     }
 
     #[test]
     fn test_parse_source_location() {
-        let scraper = DocsRsScraper::new();
-
         let href = "/src/serde/lib.rs.html#L123-456";
-        let location = scraper.parse_source_location(href).unwrap();
+        let location = DocsRsScraper::parse_source_location(href).unwrap();
 
         assert_eq!(location.file, "serde/lib.rs");
         assert_eq!(location.line, 123);
@@ -2119,22 +2416,22 @@ mod tests {
 
     #[test]
     fn discovers_current_sharded_rustdoc_assets() {
-        let scraper = DocsRsScraper::new();
+        let scraper = DocsRsScraper::new().unwrap();
         let crate_root = Url::parse("https://docs.rs/demo-crate/1.2.3/demo_crate/").unwrap();
         let assets = scraper
             .parse_rustdoc_assets(CURRENT_CRATE_HTML, &crate_root)
             .unwrap();
 
-        assert_eq!(assets.crate_root_url, crate_root);
+        assert_eq!(assets.crate_root, crate_root);
         assert_eq!(
-            assets.search_root_url.as_str(),
+            assets.search_root.as_str(),
             "https://docs.rs/demo-crate/1.2.3/search.index/root-20260715-test.js"
         );
         assert_eq!(
-            assets.all_items_url.as_str(),
+            assets.all_items.as_str(),
             "https://docs.rs/demo-crate/1.2.3/demo_crate/all.html"
         );
-        let columns = scraper.parse_stringdex_root(CURRENT_ROOT_JS).unwrap();
+        let columns = DocsRsScraper::parse_stringdex_root(CURRENT_ROOT_JS).unwrap();
         assert_eq!(columns["name"].counts, vec![4]);
         assert_eq!(columns["path"].empty_rows, HashSet::from([2, 3]));
         assert_eq!(columns["desc"].empty_rows, HashSet::from([0, 1]));
@@ -2142,14 +2439,12 @@ mod tests {
 
     #[test]
     fn rejects_malformed_current_search_root() {
-        let scraper = DocsRsScraper::new();
-        let error = scraper.parse_stringdex_root("rr_('{\")").unwrap_err();
+        let error = DocsRsScraper::parse_stringdex_root("rr_('{\")").unwrap_err();
         assert!(error.to_string().contains("rustdoc sharded"), "{error:#}");
     }
 
     #[test]
     fn decodes_and_normalizes_current_stringdex_shards() {
-        let scraper = DocsRsScraper::new();
         let names = DocsRsScraper::decode_stringdex_shard(CURRENT_NAME_JS)
             .unwrap()
             .into_iter()
@@ -2189,16 +2484,15 @@ mod tests {
             ),
         ];
 
-        let index = scraper
-            .normalize_stringdex_columns(
-                "demo_crate",
-                "1.2.3",
-                &names,
-                &paths,
-                &entries,
-                &descriptions,
-            )
-            .unwrap();
+        let index = DocsRsScraper::normalize_stringdex_columns(
+            "demo_crate",
+            "1.2.3",
+            &names,
+            &paths,
+            &entries,
+            &descriptions,
+        )
+        .unwrap();
 
         assert_eq!(index.items.len(), 4);
         let join_set = index
@@ -2220,6 +2514,83 @@ mod tests {
     }
 
     #[test]
+    fn preserves_parent_types_in_associated_item_paths() {
+        let names = ["demo_crate", "sync", "Alpha", "Beta", "new", "new"]
+            .into_iter()
+            .map(|name| Some(name.as_bytes().to_vec()))
+            .collect::<StringdexColumn>();
+        let paths = vec![
+            Some(br#"[3,""]"#.to_vec()),
+            Some(br#"[2,"demo_crate"]"#.to_vec()),
+            Some(br#"[5,"demo_crate::sync"]"#.to_vec()),
+            Some(br#"[5,"demo_crate::sync"]"#.to_vec()),
+            None,
+            None,
+        ];
+        let entries = [
+            "[0,3,0,0,0,0,0]",
+            "[0,2,1,0,0,0,0]",
+            "[0,5,2,0,0,0,0]",
+            "[0,5,2,0,0,0,0]",
+            "[0,13,2,0,3,0,0]",
+            "[0,13,2,0,4,0,0]",
+        ]
+        .into_iter()
+        .map(|entry| Some(entry.as_bytes().to_vec()))
+        .collect::<StringdexColumn>();
+        let descriptions = vec![None; names.len()];
+
+        let index = DocsRsScraper::normalize_stringdex_columns(
+            "demo_crate",
+            "1.2.3",
+            &names,
+            &paths,
+            &entries,
+            &descriptions,
+        )
+        .unwrap();
+
+        assert!(index.items.iter().any(|item| {
+            item.kind == "method"
+                && item.path == "demo_crate::sync::Alpha::new"
+                && item.parent_index == Some(2)
+        }));
+        assert!(index.items.iter().any(|item| {
+            item.kind == "method"
+                && item.path == "demo_crate::sync::Beta::new"
+                && item.parent_index == Some(3)
+        }));
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_associated_item_parent() {
+        let names = ["demo_crate", "new"]
+            .into_iter()
+            .map(|name| Some(name.as_bytes().to_vec()))
+            .collect::<StringdexColumn>();
+        let paths = vec![Some(br#"[3,""]"#.to_vec()), None];
+        let entries = ["[0,3,0,0,0,0,0]", "[0,13,1,0,99,0,0]"]
+            .into_iter()
+            .map(|entry| Some(entry.as_bytes().to_vec()))
+            .collect::<StringdexColumn>();
+        let descriptions = vec![None; names.len()];
+
+        let error = DocsRsScraper::normalize_stringdex_columns(
+            "demo_crate",
+            "1.2.3",
+            &names,
+            &paths,
+            &entries,
+            &descriptions,
+        )
+        .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("row reference 98 is out of bounds"));
+    }
+
+    #[test]
     fn decodes_stringdex_javascript_escapes_and_back_references() {
         let values = DocsRsScraper::decode_stringdex_shard(r#"rd_("a\"0")"#).unwrap();
         assert_eq!(values, vec![vec![b'"'], vec![b'"']]);
@@ -2234,10 +2605,8 @@ mod tests {
 
     #[test]
     fn normalizes_current_all_items_catalogue() {
-        let scraper = DocsRsScraper::new();
-        let index = scraper
-            .parse_all_items(CURRENT_ALL_HTML, "demo-crate", "1.2.3")
-            .unwrap();
+        let index =
+            DocsRsScraper::parse_all_items(CURRENT_ALL_HTML, "demo-crate", "1.2.3").unwrap();
 
         assert_eq!(index.items.len(), 4);
         assert!(index.items.iter().any(|item| {
@@ -2251,17 +2620,19 @@ mod tests {
                 && item.path == "demo-crate::task::spawn"
         }));
         assert_eq!(
-            scraper.find_item_href(CURRENT_ALL_HTML, "demo-crate", "demo-crate::task::JoinSet"),
+            DocsRsScraper::find_item_href(
+                CURRENT_ALL_HTML,
+                "demo-crate",
+                "demo-crate::task::JoinSet"
+            ),
             Some("task/struct.JoinSet.html".to_string())
         );
     }
 
     #[test]
     fn retains_legacy_search_index_parsing() {
-        let scraper = DocsRsScraper::new();
-        let index = scraper
-            .parse_search_index(LEGACY_SEARCH_INDEX, "demo_crate", "1.2.3")
-            .unwrap();
+        let index =
+            DocsRsScraper::parse_search_index(LEGACY_SEARCH_INDEX, "demo_crate", "1.2.3").unwrap();
 
         assert_eq!(index.items.len(), 2);
         assert_eq!(index.items[0].name, "JoinSet");
@@ -2270,11 +2641,8 @@ mod tests {
 
     #[test]
     fn parses_current_item_source_link() {
-        let scraper = DocsRsScraper::new();
         let document = Html::parse_document(CURRENT_ITEM_HTML);
-        let item = scraper
-            .parse_item_documentation(&document, "task::JoinSet")
-            .unwrap();
+        let item = DocsRsScraper::parse_item_documentation(&document, "task::JoinSet").unwrap();
         let source = item.source_location.unwrap();
 
         assert_eq!(item.kind, "struct");
@@ -2286,8 +2654,28 @@ mod tests {
     }
 
     #[test]
+    fn finds_and_parses_associated_item_sections() {
+        let document = Html::parse_document(CURRENT_ITEM_HTML);
+        let anchor = DocsRsScraper::find_associated_item_anchor(&document, "new").unwrap();
+        let item = DocsRsScraper::parse_item_documentation_at(
+            &document,
+            "task::JoinSet::new",
+            Some(&anchor),
+        )
+        .unwrap();
+
+        assert_eq!(anchor, "method.new");
+        assert_eq!(item.kind, "method");
+        assert_eq!(
+            item.signature.as_deref(),
+            Some("pub fn new() -> JoinSet<T>")
+        );
+        assert!(item.rendered_markdown.contains("Creates an empty fixture"));
+        assert_eq!(item.source_location.unwrap().line, 10);
+    }
+
+    #[test]
     fn extracts_real_source_snippet_from_current_rustdoc() {
-        let scraper = DocsRsScraper::new();
         let location = SourceLocation {
             file: "demo_crate/task/join_set.rs".to_string(),
             line: 3,
@@ -2295,9 +2683,9 @@ mod tests {
             end_line: Some(5),
             end_column: None,
         };
-        let snippet = scraper
-            .parse_source_snippet(CURRENT_SOURCE_HTML, &location, 1, "task::JoinSet")
-            .unwrap();
+        let snippet =
+            DocsRsScraper::parse_source_snippet(CURRENT_SOURCE_HTML, &location, 1, "task::JoinSet")
+                .unwrap();
 
         assert_eq!(snippet.line_start, 2);
         assert_eq!(snippet.line_end, 6);
@@ -2310,7 +2698,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_discover_item_url() {
-        let scraper = DocsRsScraper::new();
+        let scraper = DocsRsScraper::new().unwrap();
 
         // Test with a real struct that should exist
         match scraper
@@ -2324,10 +2712,7 @@ mod tests {
             }
             Err(e) => {
                 // This might fail due to network issues or docs.rs structure changes
-                println!(
-                    "URL discovery test failed (expected in some environments): {}",
-                    e
-                );
+                println!("URL discovery test failed (expected in some environments): {e}");
             }
         }
     }
@@ -2335,7 +2720,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_fetch_search_index() {
-        let scraper = DocsRsScraper::new();
+        let scraper = DocsRsScraper::new().unwrap();
         let search_data = scraper
             .fetch_search_index("tokio", "latest")
             .await
@@ -2357,7 +2742,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_fetch_current_source_snippet() {
-        let scraper = DocsRsScraper::new();
+        let scraper = DocsRsScraper::new().unwrap();
         let snippet = scraper
             .fetch_source_snippet("tokio", "latest", "task::JoinSet", 1)
             .await
@@ -2375,7 +2760,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_fetch_current_item_doc() {
-        let scraper = DocsRsScraper::new();
+        let scraper = DocsRsScraper::new().unwrap();
         let item = scraper
             .fetch_item_doc("tokio", "latest", "task::JoinSet")
             .await
@@ -2391,5 +2776,23 @@ mod tests {
             item.source_location.as_ref().map(|source| source.line),
             Some(64)
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "network-tests")]
+    async fn test_fetch_current_associated_item_doc() {
+        let scraper = DocsRsScraper::new().unwrap();
+        let item = scraper
+            .fetch_item_doc("tokio", "latest", "runtime::Runtime::new")
+            .await
+            .expect("associated-item paths must resolve through their parent pages");
+
+        assert_eq!(item.kind, "method");
+        assert_eq!(item.visibility, "public");
+        assert!(item
+            .signature
+            .as_deref()
+            .is_some_and(|signature| signature.contains("pub fn new")));
+        assert!(item.source_location.is_some());
     }
 }

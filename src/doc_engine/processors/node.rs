@@ -15,6 +15,10 @@ enum JsTsLanguage {
     TypeScript,
 }
 
+#[expect(
+    clippy::items_after_statements,
+    reason = "the recursive tree walker is intentionally local to this parser"
+)]
 fn extract_item_by_name(source_code: &str, item_name: &str, lang: JsTsLanguage) -> Result<String> {
     let language = match lang {
         JsTsLanguage::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -25,7 +29,9 @@ fn extract_item_by_name(source_code: &str, item_name: &str, lang: JsTsLanguage) 
         .set_language(&language)
         .context("Error loading tree-sitter grammar for Node.js language")?;
 
-    let tree = parser.parse(source_code, None).unwrap();
+    let tree = parser
+        .parse(source_code, None)
+        .context("tree-sitter failed to parse Node.js source")?;
 
     fn find_node<'a>(
         node: tree_sitter::Node<'a>,
@@ -80,11 +86,17 @@ fn extract_item_by_name(source_code: &str, item_name: &str, lang: JsTsLanguage) 
         None
     }
 
-    find_node(tree.root_node(), item_name, source_code.as_bytes())
-        .map(|node| node.utf8_text(source_code.as_bytes()).unwrap().to_string())
-        .context(format!("Item '{item_name}' not found in source code."))
+    let node = find_node(tree.root_node(), item_name, source_code.as_bytes())
+        .with_context(|| format!("Item '{item_name}' not found in source code."))?;
+    node.utf8_text(source_code.as_bytes())
+        .map(str::to_owned)
+        .context("tree-sitter returned an invalid UTF-8 node range")
 }
 
+#[expect(
+    clippy::items_after_statements,
+    reason = "the recursive tree walker is intentionally local to this parser"
+)]
 fn extract_jsdoc_comment(source_code: &str, item_name: &str, lang: JsTsLanguage) -> Option<String> {
     let language = match lang {
         JsTsLanguage::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -120,8 +132,8 @@ fn extract_jsdoc_comment(source_code: &str, item_name: &str, lang: JsTsLanguage)
                                     let cleaned = text
                                         .lines()
                                         .map(|line| {
-                                            line.trim_start_matches("*")
-                                                .trim_start_matches("/")
+                                            line.trim_start_matches('*')
+                                                .trim_start_matches('/')
                                                 .trim()
                                         })
                                         .filter(|line| !line.is_empty())
@@ -164,7 +176,12 @@ impl LanguageProcessor for NodeProcessor {
         finder::ensure_source_file_size(&file_path)?;
         let source_code = fs::read_to_string(&file_path).await?;
 
-        let lang_type = if relative_path.ends_with(".ts") || relative_path.ends_with(".tsx") {
+        let extension = Path::new(relative_path)
+            .extension()
+            .and_then(|ext| ext.to_str());
+        let lang_type = if extension
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx"))
+        {
             JsTsLanguage::TypeScript
         } else {
             JsTsLanguage::JavaScript

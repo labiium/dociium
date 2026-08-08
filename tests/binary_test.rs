@@ -1,3 +1,10 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "integration tests intentionally fail fast on setup and assertion failures"
+)]
+
 //! Binary execution tests for the Rust Documentation MCP Server
 //!
 //! These tests verify that the binary can be executed and basic functionality works.

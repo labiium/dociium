@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tracing::debug;
 
-use crate::index_core::types::*;
+use crate::index_core::types::SourceLocation;
 
 /// Search engine for documentation items
+#[derive(Default)]
 pub struct SearchEngine {
     _placeholder: (),
 }
@@ -98,11 +99,17 @@ impl Default for SearchFilters {
 
 impl SearchEngine {
     /// Create a new search engine
-    pub fn new() -> Result<Self> {
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    pub const fn new() -> Result<Self> {
         Ok(Self { _placeholder: () })
     }
 
     /// Perform a comprehensive search
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn search(
         &self,
         query: &str,
@@ -123,7 +130,7 @@ impl SearchEngine {
                 source_location: None,
                 visibility: "public".to_string(),
                 signature: Some(format!("fn {query}() -> ()")),
-                module_path: "".to_string(),
+                module_path: String::new(),
                 match_highlights: vec![MatchHighlight {
                     field: "name".to_string(),
                     start: 0,
@@ -144,6 +151,9 @@ impl SearchEngine {
     }
 
     /// Perform a simple fuzzy search
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn fuzzy_search(
         &self,
         term: &str,
@@ -161,6 +171,9 @@ impl SearchEngine {
     }
 
     /// Get search suggestions for autocomplete
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn get_suggestions(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
         debug!("Getting suggestions for prefix: {}", prefix);
 
@@ -179,6 +192,9 @@ impl SearchEngine {
     }
 
     /// Search for exact matches
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn exact_search(&self, term: &str, limit: usize) -> Result<Vec<EnhancedSearchResult>> {
         debug!("Performing exact search for: {}", term);
 
@@ -192,7 +208,7 @@ impl SearchEngine {
                 source_location: None,
                 visibility: "public".to_string(),
                 signature: None,
-                module_path: "".to_string(),
+                module_path: String::new(),
                 match_highlights: Vec::new(),
                 relevance_factors: RelevanceFactors {
                     exact_name_match: true,
@@ -208,12 +224,6 @@ impl SearchEngine {
     }
 }
 
-impl Default for SearchEngine {
-    fn default() -> Self {
-        Self::new().unwrap()
-    }
-}
-
 /// Query builder for complex searches
 pub struct QueryBuilder {
     terms: Vec<String>,
@@ -224,6 +234,7 @@ pub struct QueryBuilder {
 }
 
 impl QueryBuilder {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             terms: Vec::new(),
@@ -234,31 +245,37 @@ impl QueryBuilder {
         }
     }
 
+    #[must_use]
     pub fn add_term(mut self, term: impl Into<String>) -> Self {
         self.terms.push(term.into());
         self
     }
 
+    #[must_use]
     pub fn must(mut self, term: impl Into<String>) -> Self {
         self.must_terms.push(term.into());
         self
     }
 
+    #[must_use]
     pub fn should(mut self, term: impl Into<String>) -> Self {
         self.should_terms.push(term.into());
         self
     }
 
+    #[must_use]
     pub fn must_not(mut self, term: impl Into<String>) -> Self {
         self.must_not_terms.push(term.into());
         self
     }
 
+    #[must_use]
     pub fn filter_kinds(mut self, kinds: Vec<String>) -> Self {
         self.filters.kinds = Some(kinds);
         self
     }
 
+    #[must_use]
     pub fn build_query_string(&self) -> String {
         let mut parts = Vec::new();
 
@@ -293,7 +310,8 @@ impl QueryBuilder {
         parts.join(" ")
     }
 
-    pub fn get_filters(&self) -> &SearchFilters {
+    #[must_use]
+    pub const fn get_filters(&self) -> &SearchFilters {
         &self.filters
     }
 }

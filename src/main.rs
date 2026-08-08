@@ -162,7 +162,7 @@ enum Commands {
         /// Crate name
         crate_name: String,
 
-        /// Item path (e.g., "std::vec::Vec")
+        /// Item path (e.g., "`std::vec::Vec`")
         path: String,
 
         /// Crate version (optional)
@@ -175,7 +175,7 @@ enum Commands {
         /// Crate name
         crate_name: String,
 
-        /// Trait path (e.g., "std::fmt::Display")
+        /// Trait path (e.g., "`std::fmt::Display`")
         trait_path: String,
 
         /// Crate version (optional)
@@ -351,6 +351,10 @@ fn resolve_cache_dir(cli: &Cli) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the value mirrors independent command-line feature flags"
+)]
 struct ToolConfigFlags {
     rust_only: bool,
     python_only: bool,
@@ -488,9 +492,7 @@ async fn main() -> Result<()> {
             })?;
             run_http_server(&cache_dir, &listen, &path, stateless, keep_alive, config).await
         }
-        Commands::PrintCacheDir => {
-            unreachable!("Handled above")
-        }
+        Commands::PrintCacheDir => Ok(()),
 
         // Delegate all tool commands to cli_tools module
         cmd => {

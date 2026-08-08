@@ -1,6 +1,6 @@
 //! Fetcher module for downloading and managing Rust crate data
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use crates_io_api::{AsyncClient, CratesQuery, Sort};
 use flate2::read::GzDecoder;
 use governor::{Quota, RateLimiter};
@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
-use crate::doc_engine::types::*;
+use crate::doc_engine::types::{CrateInfo, CrateSearchResult, DependencyInfo, VersionInfo};
 
 /// Rate limiter for crates.io API calls (10 requests per second)
 type ApiRateLimiter = RateLimiter<
@@ -42,35 +42,44 @@ impl fmt::Debug for Fetcher {
 }
 
 impl Fetcher {
-    /// Create a new fetcher instance
-    pub fn new() -> Self {
+    /// Create a new fetcher instance.
+    ///
+    /// # Errors
+    /// Returns an error if either HTTP client cannot be initialized.
+    pub fn new() -> Result<Self> {
         let client = AsyncClient::new(
             "rdocs-mcp (https://github.com/example/rdocs-mcp)",
             Duration::from_secs(10), // Reduced from 30s to 10s
         )
-        .expect("Failed to create crates.io client");
+        .context("Failed to create crates.io client")?;
 
         let http_client = Client::builder()
             .timeout(Duration::from_secs(30)) // Reduced from 120s to 30s
             .gzip(true)
             .build()
-            .expect("Failed to create HTTP client");
+            .context("Failed to create HTTP client")?;
 
         // Rate limit: 10 requests per second
-        let rate_limiter = RateLimiter::direct(Quota::per_second(NonZeroU32::new(10).unwrap()));
+        let requests_per_second =
+            NonZeroU32::new(10).ok_or_else(|| anyhow!("rate limit must be nonzero"))?;
+        let rate_limiter = RateLimiter::direct(Quota::per_second(requests_per_second));
 
-        Self {
+        let search_capacity =
+            NonZeroUsize::new(128).ok_or_else(|| anyhow!("search cache must be nonempty"))?;
+
+        Ok(Self {
             client,
             http_client,
             rate_limiter,
-            crate_search_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(128).expect("crate search cache capacity is nonzero"),
-            )),
-        }
+            crate_search_cache: Mutex::new(LruCache::new(search_capacity)),
+        })
     }
 
     /// Search for crates on crates.io
     #[instrument(skip(self), fields(query = %query, limit = %limit))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn search_crates(&self, query: &str, limit: u32) -> Result<Vec<CrateSearchResult>> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
@@ -130,6 +139,9 @@ impl Fetcher {
 
     /// Get detailed information about a specific crate
     #[instrument(skip(self), fields(name = %name))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn crate_info(&self, name: &str) -> Result<CrateInfo> {
         // Wait for rate limit
         self.rate_limiter.until_ready().await;
@@ -211,6 +223,9 @@ impl Fetcher {
 
     /// Download and extract a crate to a temporary directory
     #[instrument(skip(self), fields(name = %name, version = %version))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn download_crate(&self, name: &str, version: &Version) -> Result<TempDir> {
         info!("Downloading crate: {}@{}", name, version);
 
@@ -266,6 +281,9 @@ impl Fetcher {
 
     /// Get the latest stable version of a crate (fast - no dependencies)
     #[instrument(skip(self), fields(name = %name))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_latest_version(&self, name: &str) -> Result<Version> {
         debug!("Getting latest version for: {}", name);
         let latest = self.get_latest_version_string(name).await?;
@@ -278,6 +296,9 @@ impl Fetcher {
 
     /// Get the latest version as a string (even faster - no semver parsing)
     #[instrument(skip(self), fields(name = %name))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_latest_version_string(&self, name: &str) -> Result<String> {
         debug!("Getting latest version string for: {}", name);
 
@@ -326,6 +347,9 @@ impl Fetcher {
 
     /// Check if a crate exists
     #[instrument(skip(self), fields(name = %name))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn crate_exists(&self, name: &str) -> Result<bool> {
         debug!("Checking if crate exists: {}", name);
 
@@ -354,6 +378,9 @@ impl Fetcher {
 
     /// Get crate download statistics
     #[instrument(skip(self), fields(name = %name))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_crate_stats(&self, name: &str) -> Result<CrateDownloadStats> {
         debug!("Getting download stats for: {}", name);
 
@@ -369,6 +396,9 @@ impl Fetcher {
 
     /// Verify downloaded crate against checksum
     #[instrument(skip(self, data), fields(name = %name, version = %version))]
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn verify_crate_checksum(
         &self,
         name: &str,
@@ -400,26 +430,25 @@ pub struct CrateDownloadStats {
     pub recent_downloads: Option<u64>,
 }
 
-impl Default for Fetcher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
 
     #[test]
     fn test_fetcher_creation() {
-        let _fetcher = Fetcher::new();
+        let _fetcher = Fetcher::new().unwrap();
         // Just test that we can create the fetcher without panicking
     }
 
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_real_crate_exists() {
-        let fetcher = Fetcher::new();
+        let fetcher = Fetcher::new().unwrap();
 
         // Test with a crate that should exist
         let exists = fetcher.crate_exists("serde").await.unwrap();
@@ -436,7 +465,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_real_search_crates() {
-        let fetcher = Fetcher::new();
+        let fetcher = Fetcher::new().unwrap();
         let results = fetcher.search_crates("serde", 5).await.unwrap();
 
         assert!(!results.is_empty());
@@ -451,7 +480,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_real_get_latest_version() {
-        let fetcher = Fetcher::new();
+        let fetcher = Fetcher::new().unwrap();
         let version = fetcher.get_latest_version("serde").await.unwrap();
 
         assert!(version.major >= 1);
@@ -461,14 +490,14 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_real_download_crate() {
-        let fetcher = Fetcher::new();
+        let fetcher = Fetcher::new().unwrap();
         let version = Version::parse("1.0.0").unwrap();
         let temp_dir = fetcher.download_crate("itoa", &version).await.unwrap();
 
         // Verify that files were created
         let extracted_files: Vec<_> = walkdir::WalkDir::new(temp_dir.path())
             .into_iter()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| e.file_type().is_file())
             .collect();
 
@@ -484,7 +513,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "network-tests")]
     async fn test_real_crate_info() {
-        let fetcher = Fetcher::new();
+        let fetcher = Fetcher::new().unwrap();
         let info = fetcher.crate_info("serde").await.unwrap();
 
         assert_eq!(info.name, "serde");

@@ -24,6 +24,9 @@ pub struct IndexCore {
 
 impl IndexCore {
     /// Create a new index core
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn new(index_dir: impl AsRef<Path>) -> Result<Self> {
         let index_dir = index_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&index_dir)?;
@@ -35,7 +38,10 @@ impl IndexCore {
     }
 
     /// Initialize the search index
-    pub fn initialize_search_index(&mut self) -> Result<()> {
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    pub const fn initialize_search_index(&mut self) -> Result<()> {
         // Placeholder implementation
         Ok(())
     }
@@ -51,6 +57,7 @@ impl Clone for IndexCore {
 }
 
 /// Symbol index for in-memory substring search over rustdoc search-index items.
+///
 /// This replaces the previous placeholder & mock result implementation with a
 /// deterministic, data-backed index (O(N) scan, N = items) adequate for small/
 /// medium crates. Future feature 'search-index' can swap in Tantivy.
@@ -71,11 +78,21 @@ struct SymbolRecord {
 
 impl SymbolIndex {
     /// Create an empty symbol index.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn new(_index_core: IndexCore) -> Result<Self> {
         Ok(Self { items: Vec::new() })
     }
 
     /// Build a symbol index from docs.rs search index data.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(
+        clippy::unused_async,
+        reason = "keeps index construction compatible with async callers"
+    )]
     pub async fn from_search_index(
         search_index_data: &traits::SearchIndexData,
         index_core: &IndexCore,
@@ -84,11 +101,10 @@ impl SymbolIndex {
         idx.items.reserve(search_index_data.items.len());
         for it in &search_index_data.items {
             // Derive module path = path minus trailing ::Name if present.
-            let module_path = if let Some(pos) = it.path.rfind("::") {
-                it.path[..pos].to_string()
-            } else {
-                search_index_data.crate_name.clone()
-            };
+            let module_path = it.path.rfind("::").map_or_else(
+                || search_index_data.crate_name.clone(),
+                |position| it.path.get(..position).unwrap_or_default().to_string(),
+            );
             idx.items.push(SymbolRecord {
                 name: it.name.clone(),
                 path: it.path.clone(),
@@ -109,6 +125,9 @@ impl SymbolIndex {
     ///    (Unmatched => excluded)
     ///
     /// Complexity: O(N) time, O(K) output (K = min(limit, matches)); O(1) extra space.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub fn search(
         &self,
         query: &str,
@@ -121,7 +140,7 @@ impl SymbolIndex {
         let q = query.to_lowercase();
         let kind_filter: Option<std::collections::HashSet<&str>> = kinds.map(|ks| {
             ks.iter()
-                .map(|s| s.as_str())
+                .map(std::string::String::as_str)
                 .collect::<std::collections::HashSet<_>>()
         });
 
@@ -193,6 +212,12 @@ pub struct SearchIndexData {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        reason = "test assertions intentionally fail fast"
+    )]
+
     use super::*;
     use tempfile::tempdir;
 

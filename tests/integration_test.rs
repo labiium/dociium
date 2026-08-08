@@ -1,3 +1,10 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "integration tests intentionally fail fast on setup and assertion failures"
+)]
+
 //! Integration tests for the Rust Documentation MCP Server
 //!
 //! Simplified tests to avoid compiler issues while still verifying functionality.
@@ -59,15 +66,15 @@ async fn create_test_server_with_config(
     Ok((server, temp_dir))
 }
 
-/// Helper function to extract text from CallToolResult
+/// Helper function to extract text from `CallToolResult`
 fn get_text_content(result: &CallToolResult) -> String {
-    match result.content.first() {
-        Some(content) => match &**content {
+    result
+        .content
+        .first()
+        .map_or_else(String::new, |content| match &**content {
             rmcp::model::RawContent::Text(text_content) => text_content.text.clone(),
             _ => String::new(),
-        },
-        _ => String::new(),
-    }
+        })
 }
 
 /// Helper function to check if result is successful
@@ -103,7 +110,7 @@ async fn test_search_crates_empty_query() {
     let (server, _temp_dir) = create_test_server().await.unwrap();
 
     let params = Parameters(SearchCratesParams {
-        query: "".to_string(),
+        query: String::new(),
         limit: Some(5),
     });
 
@@ -179,7 +186,7 @@ async fn test_get_item_doc_empty_path() {
 
     let params = Parameters(GetItemDocParams {
         crate_name: "serde".to_string(),
-        path: "".to_string(),
+        path: String::new(),
         version: None,
     });
 
@@ -971,7 +978,7 @@ async fn test_get_implementation_invalid_params() {
     // Test empty package name
     let params = Parameters(GetImplementationParams {
         language: "python".to_string(),
-        package_name: "".to_string(),
+        package_name: String::new(),
         item_path: "test.py#function".to_string(),
         context_path: None,
     });
@@ -1112,7 +1119,7 @@ async fn test_resolve_imports_python_basic() {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                 let any_resolved = json
                     .get("any_resolved")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 assert!(any_resolved, "Expected python import to resolve symbol");
             }
@@ -1150,7 +1157,7 @@ async fn test_resolve_imports_node_basic() {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                 let any_resolved = json
                     .get("any_resolved")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 if !any_resolved {
                     eprintln!("Node import did not resolve a symbol (acceptable in environments without full Node export parsing)");

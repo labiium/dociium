@@ -8,13 +8,19 @@ use tree_sitter::Parser;
 #[derive(Debug)]
 pub struct PythonProcessor;
 
+#[expect(
+    clippy::items_after_statements,
+    reason = "the recursive tree walker is intentionally local to this parser"
+)]
 fn extract_item_by_name(source_code: &str, item_name: &str) -> Result<String> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .context("Error loading tree-sitter grammar for Python")?;
 
-    let tree = parser.parse(source_code, None).unwrap();
+    let tree = parser
+        .parse(source_code, None)
+        .context("tree-sitter failed to parse Python source")?;
 
     fn find_node<'a>(
         node: tree_sitter::Node<'a>,
@@ -49,11 +55,17 @@ fn extract_item_by_name(source_code: &str, item_name: &str) -> Result<String> {
         None
     }
 
-    find_node(tree.root_node(), item_name, source_code.as_bytes())
-        .map(|node| node.utf8_text(source_code.as_bytes()).unwrap().to_string())
-        .context(format!("Item '{item_name}' not found in source code."))
+    let node = find_node(tree.root_node(), item_name, source_code.as_bytes())
+        .with_context(|| format!("Item '{item_name}' not found in source code."))?;
+    node.utf8_text(source_code.as_bytes())
+        .map(str::to_owned)
+        .context("tree-sitter returned an invalid UTF-8 node range")
 }
 
+#[expect(
+    clippy::items_after_statements,
+    reason = "the recursive tree walker is intentionally local to this parser"
+)]
 fn extract_docstring(source_code: &str, item_name: &str) -> Option<String> {
     let mut parser = Parser::new();
     if parser
@@ -147,6 +159,9 @@ impl LanguageProcessor for PythonProcessor {
 
 impl PythonProcessor {
     /// Extract all methods from a class.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn list_class_methods(
         &self,
         package_name: &str,
@@ -167,6 +182,9 @@ impl PythonProcessor {
     }
 
     /// Extract a specific method from a class.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
     pub async fn get_class_method(
         &self,
         package_name: &str,
@@ -187,6 +205,13 @@ impl PythonProcessor {
     }
 
     /// Search across an entire Python package.
+    ///
+    /// # Errors
+    /// Returns an error when the operation cannot be completed.
+    #[expect(
+        clippy::unused_async,
+        reason = "keeps the processor API uniformly asynchronous"
+    )]
     pub async fn search_package(
         &self,
         package_name: &str,
