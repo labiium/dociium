@@ -57,10 +57,8 @@ fn extract_text(result: &CallToolResult) -> String {
     result
         .content
         .first()
-        .and_then(|c| match &**c {
-            rmcp::model::RawContent::Text(t) => Some(t.text.clone()),
-            _ => None,
-        })
+        .and_then(rmcp::model::ContentBlock::as_text)
+        .map(|text| text.text.clone())
         .unwrap_or_default()
 }
 

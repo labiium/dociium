@@ -545,10 +545,7 @@ async fn run_http_server(
         tool_config.cache_enabled
     );
 
-    let mut config = StreamableHttpServerConfig {
-        stateful_mode: !stateless,
-        ..Default::default()
-    };
+    let mut config = StreamableHttpServerConfig::default().with_legacy_session_mode(!stateless);
 
     if let Some(secs) = keep_alive {
         if secs == 0 {

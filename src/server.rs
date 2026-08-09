@@ -8,7 +8,10 @@ use anyhow::Result;
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ErrorData, Implementation, ServerCapabilities, ServerInfo},
+    model::{
+        CacheScope, CallToolResponse, CallToolResult, ErrorData, Implementation, ProtocolVersion,
+        ServerCapabilities, ServerInfo,
+    },
     service::RequestContext,
     tool, tool_router, RoleServer, ServerHandler,
 };
@@ -938,6 +941,20 @@ fn tool_for_config(mut tool: rmcp::model::Tool, config: &ToolConfig) -> rmcp::mo
     tool
 }
 
+fn mcp_tagged_union_schema<T: JsonSchema>() -> Arc<serde_json::Map<String, serde_json::Value>> {
+    let mut schema = match serde_json::to_value(schemars::schema_for!(T)) {
+        Ok(serde_json::Value::Object(schema)) => schema,
+        Ok(_) | Err(_) => serde_json::Map::new(),
+    };
+    schema.insert(
+        "type".to_string(),
+        serde_json::Value::String("object".to_string()),
+    );
+    schema.remove("title");
+    schema.remove("description");
+    Arc::new(schema)
+}
+
 #[tool_router]
 impl RustDocsMcpServer {
     fn ensure_rust_enabled(&self) -> Result<(), ErrorData> {
@@ -986,6 +1003,7 @@ impl RustDocsMcpServer {
 
     /// Search documentation/code across languages.
     #[tool(
+        input_schema = mcp_tagged_union_schema::<SearchParams>(),
         description = "Search documentation and code. Python semantic search requires target='code', package='<installed package>', and query='<intent>'; never omit package. Other targets: crates (Rust discovery), symbols (Rust items within package), trait_impls, and impls_for_type. Node packages are read-only; use read for known Node paths. Keep limit small for focused searches."
     )]
     pub async fn search(
@@ -1057,6 +1075,7 @@ impl RustDocsMcpServer {
 
     /// Fetch documentation/source or resolve a specific item.
     #[tool(
+        input_schema = mcp_tagged_union_schema::<ReadParams>(),
         description = "Read a known documentation, source, or operational status target. Pick the variant that matches your intent — each branch declares its own required fields, so the schema tells you exactly what to send. Targets: item_doc (Rust docs for an item), source (Rust source or Python/Node implementation), implementation (Python/Node source for a known item), imports (resolve use/import/from statements), class_methods (list Python class methods), class_method (read one Python method), crate_info (Rust crate metadata), cache_status (read-only cache counters and occupancy)."
     )]
     pub async fn read(&self, params: Parameters<ReadParams>) -> Result<CallToolResult, ErrorData> {
@@ -2143,18 +2162,14 @@ impl RustDocsMcpServer {
 
 impl ServerHandler for RustDocsMcpServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: rmcp::model::ProtocolVersion::default(),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation {
-                name: "dociium".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                title: Some("Dociium Docs MCP".to_string()),
-                website_url: Some("https://github.com/labiium/dociium".to_string()),
-                icons: Some(vec![]),
-            },
-            instructions: Some(DOCIIUM_INSTRUCTIONS.to_string()),
-        }
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2026_07_28)
+            .with_server_info(
+                Implementation::new("dociium", env!("CARGO_PKG_VERSION"))
+                    .with_title("Dociium Docs MCP")
+                    .with_website_url("https://github.com/labiium/dociium"),
+            )
+            .with_instructions(DOCIIUM_INSTRUCTIONS)
     }
 
     async fn initialize(
@@ -2177,18 +2192,16 @@ impl ServerHandler for RustDocsMcpServer {
             .map(|tool| tool_for_config(tool, &self.config))
             .collect();
 
-        Ok(rmcp::model::ListToolsResult {
-            tools: filtered_tools,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(rmcp::model::ListToolsResult::with_all_items(filtered_tools)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Public))
     }
 
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         use rmcp::handler::server::tool::ToolCallContext;
 
         let tool_context = ToolCallContext::new(self, request, context);
@@ -2380,8 +2393,14 @@ mod tests {
 
     #[test]
     fn test_registered_mcp_router_contains_only_search_and_read() {
-        let mut names: Vec<String> = RustDocsMcpServer::tool_router()
-            .list_all()
+        let tools = RustDocsMcpServer::tool_router().list_all();
+        assert!(tools.iter().all(|tool| {
+            tool.input_schema
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                == Some("object")
+        }));
+        let mut names: Vec<String> = tools
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();

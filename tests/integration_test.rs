@@ -71,10 +71,8 @@ fn get_text_content(result: &CallToolResult) -> String {
     result
         .content
         .first()
-        .map_or_else(String::new, |content| match &**content {
-            rmcp::model::RawContent::Text(text_content) => text_content.text.clone(),
-            _ => String::new(),
-        })
+        .and_then(rmcp::model::ContentBlock::as_text)
+        .map_or_else(String::new, |text_content| text_content.text.clone())
 }
 
 /// Helper function to check if result is successful
@@ -332,6 +330,10 @@ async fn test_server_creation_and_info() {
     // Should be able to get server info
     let info = server.get_info();
     assert_eq!(info.server_info.name, "dociium");
+    assert_eq!(info.protocol_version.as_str(), "2026-07-28");
+    assert!(server
+        .supported_protocol_versions()
+        .contains(&rmcp::model::ProtocolVersion::V_2026_07_28));
     assert!(!info.server_info.version.is_empty());
     assert!(info.capabilities.tools.is_some());
 
