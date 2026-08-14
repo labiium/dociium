@@ -22,7 +22,7 @@ use std::{borrow::Cow, path::Path, sync::Arc};
 use tokio::fs;
 
 /// The complete MCP tool surface exposed to agents.
-const DEFAULT_ADVERTISED_TOOLS: &[&str] = &["search", "read"];
+const DEFAULT_ADVERTISED_TOOLS: &[&str] = &["search", "read", "component_profile"];
 static IMPORT_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
     std::sync::OnceLock::new();
 
@@ -31,7 +31,7 @@ static IMPORT_WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
 /// per-property description.
 const DOCIIUM_INSTRUCTIONS: &str = "\
 Dociium gives you read-only access to Rust, Python, and Node package documentation and source code. \
-You have exactly TWO tools: `search` and `read`. Each tool's `target` field selects one variant; \
+You have three tools: `search`, `read`, and `component_profile`. Each search/read tool's `target` field selects one variant; \
 each variant has its own REQUIRED fields. Send exactly the fields the variant requires — extras are rejected.
 
 ## search
@@ -75,6 +75,50 @@ pub struct ToolConfig {
     pub cache_enabled: bool,
 }
 
+/// Machine-readable capability declaration consumed by Mesurii Bench.
+///
+/// This is a description of the handlers that are available in the running
+/// process, not an authorization list.  Bench uses it to make the runtime
+/// self-describing while the agent remains free to select any advertised
+/// language handler.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanguageProfileManifest {
+    pub profile: String,
+    pub effective_mode: String,
+    pub supported_languages: Vec<String>,
+    pub indexing_handlers: Vec<String>,
+    pub approval_required: bool,
+}
+
+/// The live, versioned capability contract exposed by the Archive component.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentProfile {
+    pub schema: String,
+    pub component: String,
+    pub profile: String,
+    pub ready: bool,
+    pub gates: Vec<String>,
+    pub effective_mode: String,
+    pub supported_languages: Vec<String>,
+    pub indexing_handlers: Vec<String>,
+    pub approval_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the value mirrors independent command-line feature flags"
+)]
+pub struct ToolConfigFlags {
+    pub rust_only: bool,
+    pub python_only: bool,
+    pub node_only: bool,
+    pub no_rust: bool,
+    pub no_python: bool,
+    pub no_node: bool,
+    pub no_cache: bool,
+}
+
 impl ToolConfig {
     /// Create a config with all tools enabled
     #[must_use]
@@ -84,6 +128,116 @@ impl ToolConfig {
             python_enabled: true,
             node_enabled: true,
             cache_enabled: true,
+        }
+    }
+
+    /// The Mesurii Bench profile: every language and index handler is active.
+    #[must_use]
+    pub const fn bench() -> Self {
+        Self::all()
+    }
+
+    /// Resolve the optional Bench language profile environment variable.
+    ///
+    /// An unset variable retains the historical all-language default.  The
+    /// named single-language values are kept for backwards-compatible local
+    /// deployments; `all` is the production Bench profile.
+    ///
+    /// # Errors
+    /// Returns an error when `DOCIIUM_LANGUAGE_MODE` contains an unknown mode.
+    pub fn from_environment() -> anyhow::Result<Self> {
+        let Ok(raw) = std::env::var("DOCIIUM_LANGUAGE_MODE") else {
+            return Ok(Self::all());
+        };
+        Self::from_mode(&raw)
+    }
+
+    fn from_mode(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "bench" => Ok(Self::bench()),
+            "rust" | "rust-only" => Ok(Self::rust_only()),
+            "python" | "python-only" => Ok(Self::python_only()),
+            "node" | "node-only" | "nodejs" => Ok(Self::node_only()),
+            other => Err(anyhow::anyhow!(
+                "DOCIIUM_LANGUAGE_MODE must be one of all, rust, python, or node (got '{other}')"
+            )),
+        }
+    }
+
+    /// Return the effective mode name for a machine-readable Bench manifest.
+    #[must_use]
+    pub fn effective_mode(&self) -> String {
+        match (self.rust_enabled, self.python_enabled, self.node_enabled) {
+            (true, true, true) => "all".to_string(),
+            (true, false, false) => "rust".to_string(),
+            (false, true, false) => "python".to_string(),
+            (false, false, true) => "node".to_string(),
+            (rust, python, node) => {
+                let mut enabled = Vec::new();
+                if rust {
+                    enabled.push("rust");
+                }
+                if python {
+                    enabled.push("python");
+                }
+                if node {
+                    enabled.push("node");
+                }
+                enabled.join(",")
+            }
+        }
+    }
+
+    /// Produce the runtime capability manifest expected by Bench.
+    #[must_use]
+    pub fn profile_manifest(&self) -> LanguageProfileManifest {
+        let languages = [
+            (self.rust_enabled, "rust"),
+            (self.python_enabled, "python"),
+            (self.node_enabled, "node"),
+        ];
+        let supported_languages = languages
+            .into_iter()
+            .filter(|(enabled, _)| *enabled)
+            .map(|(_, name)| name.to_string())
+            .collect();
+        let indexing_handlers = [
+            (self.rust_enabled, "rustdoc"),
+            (self.python_enabled, "python-semantic"),
+            (self.node_enabled, "node-source"),
+        ]
+        .into_iter()
+        .filter(|(enabled, _)| *enabled)
+        .map(|(_, name)| name.to_string())
+        .collect();
+        LanguageProfileManifest {
+            profile: if self.effective_mode() == "all" {
+                "mesurii-bench"
+            } else {
+                "dociium-language"
+            }
+            .to_string(),
+            effective_mode: self.effective_mode(),
+            supported_languages,
+            indexing_handlers,
+            approval_required: false,
+        }
+    }
+
+    /// Build the versioned Archive component profile from this exact config.
+    #[must_use]
+    pub fn component_profile(&self) -> ComponentProfile {
+        let manifest = self.profile_manifest();
+        ComponentProfile {
+            schema: "mesurii.component-profile.v1".to_string(),
+            component: "archive".to_string(),
+            profile: manifest.profile,
+            ready: !manifest.supported_languages.is_empty(),
+            gates: Vec::new(),
+            effective_mode: manifest.effective_mode,
+            supported_languages: manifest.supported_languages,
+            indexing_handlers: manifest.indexing_handlers,
+            approval_required: false,
         }
     }
 
@@ -179,6 +333,62 @@ impl ToolConfig {
     }
 }
 
+/// Resolve the effective tool configuration once for CLI, profile reporting,
+/// and server construction.
+///
+/// Explicit `*-only` flags take precedence over the
+/// environment. Legacy negative flags describe a complete language surface,
+/// so they start from all languages even when a stale single-language env mode
+/// is present; this prevents `--no-rust`-style deployments from collapsing to
+/// an invalid empty configuration.
+///
+/// # Errors
+/// Returns an error for conflicting flags, unknown environment modes, or an
+/// empty resulting language surface.
+pub fn resolve_tool_config(flags: ToolConfigFlags) -> anyhow::Result<ToolConfig> {
+    let mode = std::env::var("DOCIIUM_LANGUAGE_MODE").ok();
+    resolve_tool_config_with_mode(flags, mode.as_deref())
+}
+
+fn resolve_tool_config_with_mode(
+    flags: ToolConfigFlags,
+    mode: Option<&str>,
+) -> anyhow::Result<ToolConfig> {
+    let exclusive_count = [flags.rust_only, flags.python_only, flags.node_only]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count();
+    if exclusive_count > 1 {
+        return Err(anyhow::anyhow!(
+            "Cannot use multiple --*-only flags simultaneously (use at most one of --rust-only, --python-only, --node-only)"
+        ));
+    }
+
+    let has_negative_flags = flags.no_rust || flags.no_python || flags.no_node;
+    let mut config = if flags.rust_only {
+        ToolConfig::rust_only()
+    } else if flags.python_only {
+        ToolConfig::python_only()
+    } else if flags.node_only {
+        ToolConfig::node_only()
+    } else if has_negative_flags {
+        ToolConfig::all()
+    } else if mode.is_some() {
+        ToolConfig::from_mode(mode.unwrap_or_default())?
+    } else {
+        ToolConfig::all()
+    };
+
+    config = config.apply_disables(
+        flags.no_rust,
+        flags.no_python,
+        flags.no_node,
+        flags.no_cache,
+    );
+    config.validate()?;
+    Ok(config)
+}
+
 #[derive(Debug, Clone)]
 pub struct RustDocsMcpServer {
     engine: Arc<DocEngine>,
@@ -217,6 +427,13 @@ impl RustDocsMcpServer {
             tool_router: Self::tool_router(),
             config,
         }
+    }
+
+    /// Return the live component profile derived from the server's resolved
+    /// configuration, rather than reconstructing it from process environment.
+    #[must_use]
+    pub fn live_component_profile(&self) -> ComponentProfile {
+        self.config.component_profile()
     }
 }
 
@@ -999,6 +1216,14 @@ impl RustDocsMcpServer {
                 "with that language category enabled",
             ))
         }
+    }
+
+    /// Return the live Archive component profile for Bench attestation.
+    #[tool(
+        description = "Return the live Mesurii Archive component profile. This takes no arguments and reports the exact capabilities of this running server."
+    )]
+    pub async fn component_profile(&self) -> Result<CallToolResult, ErrorData> {
+        to_tool_result(&self.live_component_profile(), "component profile")
     }
 
     /// Search documentation/code across languages.
@@ -2259,6 +2484,92 @@ mod tests {
     }
 
     #[test]
+    fn resolver_negative_flags_select_remaining_languages_even_with_single_mode() {
+        let config = resolve_tool_config_with_mode(
+            ToolConfigFlags {
+                no_rust: true,
+                ..ToolConfigFlags::default()
+            },
+            Some("rust"),
+        )
+        .unwrap();
+        assert!(!config.rust_enabled);
+        assert!(config.python_enabled);
+        assert!(config.node_enabled);
+    }
+
+    #[test]
+    fn resolver_only_flags_have_precedence_over_environment_mode() {
+        let config = resolve_tool_config_with_mode(
+            ToolConfigFlags {
+                node_only: true,
+                ..ToolConfigFlags::default()
+            },
+            Some("python"),
+        )
+        .unwrap();
+        assert_eq!(config.effective_mode(), "node");
+    }
+
+    #[test]
+    fn resolver_cache_disable_preserves_environment_language_mode() {
+        let config = resolve_tool_config_with_mode(
+            ToolConfigFlags {
+                no_cache: true,
+                ..ToolConfigFlags::default()
+            },
+            Some("python"),
+        )
+        .unwrap();
+        assert_eq!(config.effective_mode(), "python");
+        assert!(!config.cache_enabled);
+    }
+
+    #[tokio::test]
+    async fn live_component_profile_is_derived_from_server_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(DocEngine::new(temp.path()).await.unwrap());
+        let server = RustDocsMcpServer::from_engine_with_config(engine, ToolConfig::python_only());
+        let profile = server.live_component_profile();
+        assert_eq!(profile.schema, "mesurii.component-profile.v1");
+        assert_eq!(profile.component, "archive");
+        assert_eq!(profile.profile, "dociium-language");
+        assert_eq!(profile.effective_mode, "python");
+        assert_eq!(profile.supported_languages, vec!["python"]);
+        assert_eq!(profile.indexing_handlers, vec!["python-semantic"]);
+        assert!(profile.ready);
+        assert!(profile.gates.is_empty());
+        assert!(!profile.approval_required);
+
+        let response = server.component_profile().await.unwrap();
+        assert_eq!(response.structured_content.unwrap()["component"], "archive");
+    }
+
+    #[test]
+    fn bench_profile_declares_all_handlers_without_approval_gate() {
+        let manifest = ToolConfig::bench().profile_manifest();
+        assert_eq!(manifest.profile, "mesurii-bench");
+        assert_eq!(manifest.effective_mode, "all");
+        assert_eq!(manifest.supported_languages, vec!["rust", "python", "node"]);
+        assert_eq!(
+            manifest.indexing_handlers,
+            vec!["rustdoc", "python-semantic", "node-source"]
+        );
+        assert!(!manifest.approval_required);
+    }
+
+    #[test]
+    fn effective_mode_reflects_legacy_single_language_profiles() {
+        assert_eq!(ToolConfig::rust_only().effective_mode(), "rust");
+        assert_eq!(ToolConfig::python_only().effective_mode(), "python");
+        assert_eq!(ToolConfig::node_only().effective_mode(), "node");
+        assert_eq!(
+            ToolConfig::python_only().profile_manifest().profile,
+            "dociium-language"
+        );
+    }
+
+    #[test]
     fn test_tool_config_apply_disables() {
         let config = ToolConfig::all().apply_disables(true, false, false, false); // disable rust only
 
@@ -2361,6 +2672,7 @@ mod tests {
             "search_crates",
             "search",
             "read",
+            "component_profile",
             "crate_info",
             "get_item_doc",
             "list_trait_impls",
@@ -2385,14 +2697,14 @@ mod tests {
                 .count()
         };
 
-        assert_eq!(count(ToolConfig::all()), 2);
-        assert_eq!(count(ToolConfig::rust_only()), 2);
-        assert_eq!(count(ToolConfig::python_only()), 2);
-        assert_eq!(count(ToolConfig::node_only()), 2);
+        assert_eq!(count(ToolConfig::all()), 3);
+        assert_eq!(count(ToolConfig::rust_only()), 3);
+        assert_eq!(count(ToolConfig::python_only()), 3);
+        assert_eq!(count(ToolConfig::node_only()), 3);
     }
 
     #[test]
-    fn test_registered_mcp_router_contains_only_search_and_read() {
+    fn test_registered_mcp_router_contains_search_read_and_component_profile() {
         let tools = RustDocsMcpServer::tool_router().list_all();
         assert!(tools.iter().all(|tool| {
             tool.input_schema
@@ -2400,13 +2712,20 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 == Some("object")
         }));
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_ref())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"search"));
+        assert!(names.contains(&"read"));
+        assert!(names.contains(&"component_profile"));
         let mut names: Vec<String> = tools
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();
         names.sort();
 
-        assert_eq!(names, ["read", "search"]);
+        assert_eq!(names, ["component_profile", "read", "search"]);
     }
 
     #[test]
