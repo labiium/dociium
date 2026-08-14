@@ -102,6 +102,13 @@ pub struct ComponentProfile {
     pub supported_languages: Vec<String>,
     pub indexing_handlers: Vec<String>,
     pub approval_required: bool,
+    /// Exact source revision supplied by the outer Mesurii launcher. This is
+    /// attestation metadata, not an authorization gate for handlers.
+    pub source_revision: Option<String>,
+}
+
+fn is_exact_source_revision(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -228,16 +235,43 @@ impl ToolConfig {
     #[must_use]
     pub fn component_profile(&self) -> ComponentProfile {
         let manifest = self.profile_manifest();
+        let source_revision = if manifest.profile == "mesurii-bench" {
+            std::env::var("MESURII_DOCIIUM_SOURCE_REVISION").ok()
+        } else {
+            None
+        };
+        self.component_profile_with_source_revision(source_revision.as_deref())
+    }
+
+    fn component_profile_with_source_revision(
+        &self,
+        source_revision: Option<&str>,
+    ) -> ComponentProfile {
+        let manifest = self.profile_manifest();
+        let is_bench = manifest.profile == "mesurii-bench";
+        let source_revision = if is_bench {
+            source_revision
+                .filter(|value| is_exact_source_revision(value))
+                .map(str::to_owned)
+        } else {
+            None
+        };
         ComponentProfile {
             schema: "mesurii.component-profile.v1".to_string(),
             component: "archive".to_string(),
             profile: manifest.profile,
-            ready: !manifest.supported_languages.is_empty(),
-            gates: Vec::new(),
+            ready: !manifest.supported_languages.is_empty()
+                && (!is_bench || source_revision.is_some()),
+            gates: if is_bench && source_revision.is_none() {
+                vec!["source_revision".to_string()]
+            } else {
+                Vec::new()
+            },
             effective_mode: manifest.effective_mode,
             supported_languages: manifest.supported_languages,
             indexing_handlers: manifest.indexing_handlers,
             approval_required: false,
+            source_revision,
         }
     }
 
@@ -2556,6 +2590,41 @@ mod tests {
             vec!["rustdoc", "python-semantic", "node-source"]
         );
         assert!(!manifest.approval_required);
+    }
+
+    #[test]
+    fn bench_component_profile_publishes_exact_source_revision() {
+        let profile = ToolConfig::bench().component_profile_with_source_revision(Some(
+            "0123456789abcdef0123456789abcdef01234567",
+        ));
+        assert!(profile.ready);
+        assert!(profile.gates.is_empty());
+        assert_eq!(
+            profile.source_revision.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    #[test]
+    fn bench_component_profile_fails_closed_without_exact_source_revision() {
+        for revision in [
+            None,
+            Some("not-a-revision"),
+            Some("0123456789abcdef0123456789abcdef012345678"),
+        ] {
+            let profile = ToolConfig::bench().component_profile_with_source_revision(revision);
+            assert!(!profile.ready);
+            assert_eq!(profile.gates, vec!["source_revision"]);
+            assert_eq!(profile.source_revision, None);
+        }
+    }
+
+    #[test]
+    fn standard_component_profile_keeps_source_revision_optional() {
+        let profile = ToolConfig::python_only().component_profile_with_source_revision(None);
+        assert!(profile.ready);
+        assert!(profile.gates.is_empty());
+        assert_eq!(profile.source_revision, None);
     }
 
     #[test]
