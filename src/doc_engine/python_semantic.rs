@@ -431,17 +431,48 @@ fn extract_entries(
                 }
             }
             "decorated_definition" => {
+                let is_property = node.children(&mut node.walk()).any(|child| {
+                    child.kind() == "decorator"
+                        && child
+                            .utf8_text(source.as_bytes())
+                            .is_ok_and(|decorator| decorator.trim() == "@property")
+                });
                 for child in node.children(&mut node.walk()) {
                     if child.kind() == "function_definition" {
-                        visit(
-                            child,
-                            source,
-                            lines,
-                            module_path,
-                            result_file,
-                            enclosing_class,
-                            entries,
-                        )?;
+                        if is_property {
+                            if let Some(class_path) = enclosing_class {
+                                if let Some(entry) = build_entry(
+                                    child,
+                                    source,
+                                    lines,
+                                    class_path,
+                                    result_file,
+                                    "property",
+                                )? {
+                                    entries.push(entry);
+                                }
+                            } else {
+                                visit(
+                                    child,
+                                    source,
+                                    lines,
+                                    module_path,
+                                    result_file,
+                                    enclosing_class,
+                                    entries,
+                                )?;
+                            }
+                        } else {
+                            visit(
+                                child,
+                                source,
+                                lines,
+                                module_path,
+                                result_file,
+                                enclosing_class,
+                                entries,
+                            )?;
+                        }
                         break;
                     }
                 }
@@ -521,7 +552,7 @@ fn build_entry(
 
     let qualified_path = format!("{}.{}", containing_path, name);
     let canonical_path = qualified_path.clone();
-    let (read_target, read_path, read_method) = if kind == "method" {
+    let (read_target, read_path, read_method) = if matches!(kind, "method" | "property") {
         let class_name = containing_path
             .rsplit('.')
             .next()
@@ -1236,5 +1267,34 @@ class PowerSupply:
         assert!(result
             .qualified_path
             .ends_with("PowerSupply.get_output_state"));
+    }
+
+    #[test]
+    fn decorated_property_is_identified_as_an_attribute_not_a_method() {
+        let tmp = tempdir().unwrap();
+        let pkg_root = tmp.path().join("sample_pkg");
+        fs::create_dir_all(&pkg_root).unwrap();
+        write_file(&pkg_root.join("__init__.py"), "");
+        write_file(
+            &pkg_root.join("bench.py"),
+            r#"
+class Bench:
+    @property
+    def instruments(self) -> dict[str, object]:
+        """Return instruments keyed by alias."""
+        return {}
+"#,
+        );
+
+        let index = PythonSemanticIndex::build("sample_pkg", &pkg_root).unwrap();
+        let result = index
+            .search("Bench instruments", 5)
+            .into_iter()
+            .find(|result| result.item_name == "instruments")
+            .expect("property should be indexed");
+
+        assert_eq!(result.kind, "property");
+        assert_eq!(result.read.target, "class_method");
+        assert_eq!(result.read.method.as_deref(), Some("instruments"));
     }
 }
