@@ -7,26 +7,79 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
 /// Information about a single method in a class.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "serialized method metadata preserves independent Python modifiers"
-)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MethodInfo {
     pub name: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docstring: Option<String>,
+    /// True when a class-method listing shortened the docstring preview.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub docstring_truncated: bool,
+    /// Complete method source. Method listings omit it by default; focused
+    /// method reads always include it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub line_start: usize,
     pub line_end: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_staticmethod: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_classmethod: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_property: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_async: bool,
+    /// Distinguishes repeated definitions such as property accessors and
+    /// overload declarations without collapsing them by bare method name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessor: Option<String>,
+    /// The class that originally declared this method when inheritance was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// True only for methods inherited from a base class.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherited: bool,
+}
+
+impl MethodInfo {
+    /// Convert a method to the compact form used by class-method listings.
+    pub fn without_source(mut self) -> Self {
+        self.source = None;
+        if let Some(docstring) = &self.docstring {
+            let summary = docstring
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            if summary != docstring || summary.chars().count() > 160 {
+                let mut preview = summary.chars().take(160).collect::<String>();
+                if summary.chars().count() > 160 {
+                    preview.push('…');
+                }
+                self.docstring = Some(preview);
+                self.docstring_truncated = true;
+            }
+        }
+        self
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Class-method extraction result, including inheritance-resolution diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassMethodListing {
+    pub methods: Vec<MethodInfo>,
+    pub unresolved_bases: Vec<String>,
 }
 
 /// Complete information about a Python class.
@@ -62,9 +115,6 @@ pub struct SearchResult {
 }
 
 /// Extract all methods from a class using tree-sitter.
-///
-/// # Errors
-/// Returns an error when the operation cannot be completed.
 pub fn extract_class_methods(
     source_code: &str,
     class_name: &str,
@@ -80,8 +130,20 @@ pub fn extract_class_methods(
         .context("Failed to parse Python source")?;
 
     let class_node = find_class_node(tree.root_node(), class_name, source_code.as_bytes())
-        .context(format!("Class '{class_name}' not found"))?;
+        .context(format!("Class '{}' not found", class_name))?;
 
+    Ok(extract_methods_from_class_node(
+        class_node,
+        source_code.as_bytes(),
+        include_private,
+    ))
+}
+
+fn extract_methods_from_class_node(
+    class_node: Node,
+    source: &[u8],
+    include_private: bool,
+) -> Vec<MethodInfo> {
     let mut methods = Vec::new();
 
     // Get the class body
@@ -91,16 +153,14 @@ pub fn extract_class_methods(
         for child in body.children(&mut cursor) {
             match child.kind() {
                 "function_definition" => {
-                    if let Some(method_info) =
-                        extract_method_info(child, source_code.as_bytes(), include_private)
-                    {
+                    if let Some(method_info) = extract_method_info(child, source, include_private) {
                         methods.push(method_info);
                     }
                 }
                 "decorated_definition" => {
                     // Handle @staticmethod, @classmethod, @property
                     if let Some(method_info) =
-                        extract_decorated_method(child, source_code.as_bytes(), include_private)
+                        extract_decorated_method(child, source, include_private)
                     {
                         methods.push(method_info);
                     }
@@ -110,13 +170,227 @@ pub fn extract_class_methods(
         }
     }
 
-    Ok(methods)
+    methods
+}
+
+/// Extract direct and package-local inherited methods without executing Python.
+///
+/// Base classes are resolved by fully-qualified suffix and, when necessary, by
+/// a unique class name within the package. This covers normal same-package and
+/// same-module inheritance while leaving third-party/external bases untouched.
+pub fn extract_class_methods_with_inheritance(
+    package_root: &Path,
+    file_path: &Path,
+    class_name: &str,
+    include_private: bool,
+    include_inherited: bool,
+) -> Result<ClassMethodListing> {
+    let source = std::fs::read_to_string(file_path)?;
+    let target = class_record_for_name(&source, class_name)
+        .with_context(|| format!("Class '{}' not found", class_name))?;
+    let mut methods = extract_class_methods(&source, class_name, include_private)?;
+    if !include_inherited || target.base_classes.is_empty() {
+        return Ok(ClassMethodListing {
+            methods,
+            unresolved_bases: Vec::new(),
+        });
+    }
+
+    let records = collect_package_class_records(package_root)?;
+    let mut by_name: HashMap<String, ClassRecord> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for record in records {
+        let record_name = record.name.clone();
+        if by_name.insert(record_name.clone(), record).is_some() {
+            ambiguous.insert(record_name);
+        }
+    }
+
+    let mut seen = methods
+        .iter()
+        .map(|method| method.name.clone())
+        .collect::<HashSet<_>>();
+    let mut visiting = HashSet::new();
+    let mut unresolved = BTreeSet::new();
+    for base in &target.base_classes {
+        append_inherited_methods(
+            base,
+            &by_name,
+            &ambiguous,
+            include_private,
+            &mut seen,
+            &mut visiting,
+            &mut unresolved,
+            &mut methods,
+        );
+    }
+    Ok(ClassMethodListing {
+        methods,
+        unresolved_bases: unresolved.into_iter().collect(),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ClassRecord {
+    name: String,
+    base_classes: Vec<String>,
+    methods: Vec<MethodInfo>,
+}
+
+fn append_inherited_methods(
+    class_name: &str,
+    records: &HashMap<String, ClassRecord>,
+    ambiguous: &HashSet<String>,
+    include_private: bool,
+    seen: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
+    unresolved: &mut BTreeSet<String>,
+    output: &mut Vec<MethodInfo>,
+) {
+    let class_name = class_name.rsplit('.').next().unwrap_or(class_name);
+    if ambiguous.contains(class_name) {
+        unresolved.insert(format!("{class_name} (ambiguous)"));
+        return;
+    }
+    if !visiting.insert(class_name.to_string()) {
+        return;
+    }
+    let Some(record) = records.get(class_name) else {
+        unresolved.insert(class_name.to_string());
+        visiting.remove(class_name);
+        return;
+    };
+    let newly_inherited_names = record
+        .methods
+        .iter()
+        .filter(|method| !seen.contains(&method.name))
+        .map(|method| method.name.clone())
+        .collect::<HashSet<_>>();
+    for method in &record.methods {
+        if !include_private && method.name.starts_with('_') && !method.name.starts_with("__") {
+            continue;
+        }
+        if newly_inherited_names.contains(&method.name) {
+            let mut inherited = method.clone();
+            inherited.origin = Some(record.name.clone());
+            inherited.inherited = true;
+            output.push(inherited);
+        }
+    }
+    seen.extend(newly_inherited_names);
+    for base in &record.base_classes {
+        append_inherited_methods(
+            base,
+            records,
+            ambiguous,
+            include_private,
+            seen,
+            visiting,
+            unresolved,
+            output,
+        );
+    }
+    visiting.remove(class_name);
+}
+
+fn collect_package_class_records(package_root: &Path) -> Result<Vec<ClassRecord>> {
+    let canonical_root = std::fs::canonicalize(package_root)
+        .with_context(|| format!("Failed to resolve package root {}", package_root.display()))?;
+    let mut records = Vec::new();
+    for entry in WalkDir::new(&canonical_root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("py"))
+    {
+        let file = std::fs::canonicalize(entry.path())?;
+        if !file.starts_with(&canonical_root) {
+            continue;
+        }
+        crate::doc_engine::finder::ensure_source_file_size(&file)?;
+        let source = std::fs::read_to_string(&file)?;
+        records.extend(class_records(&source)?);
+    }
+    Ok(records)
+}
+
+fn class_records(source: &str) -> Result<Vec<ClassRecord>> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .context("Failed to set Python language")?;
+    let tree = parser
+        .parse(source, None)
+        .context("Failed to parse Python source")?;
+    let mut records = Vec::new();
+    fn visit(node: Node, source: &[u8], records: &mut Vec<ClassRecord>) {
+        if node.kind() == "class_definition" {
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|node| node.utf8_text(source).ok())
+            {
+                let base_classes = base_names(node, source);
+                let methods = extract_methods_from_class_node(node, source, true);
+                records.push(ClassRecord {
+                    name: name.to_string(),
+                    base_classes,
+                    methods,
+                });
+                // Nested classes are independent records, but do not walk
+                // function bodies to avoid treating local functions as methods.
+                if let Some(body) = node.child_by_field_name("body") {
+                    for child in body.children(&mut body.walk()) {
+                        if child.kind() == "class_definition" {
+                            visit(child, source, records);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for child in node.children(&mut node.walk()) {
+            visit(child, source, records);
+        }
+    }
+    visit(tree.root_node(), source.as_bytes(), &mut records);
+    Ok(records)
+}
+
+fn base_names(class_node: Node, source: &[u8]) -> Vec<String> {
+    let Some(superclasses) = class_node.child_by_field_name("superclasses") else {
+        return Vec::new();
+    };
+    superclasses
+        .named_children(&mut superclasses.walk())
+        .filter_map(|child| base_name(child, source))
+        .collect()
+}
+
+fn base_name(node: Node, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "attribute" => node
+            .utf8_text(source)
+            .ok()
+            .and_then(|value| value.rsplit('.').next())
+            .map(str::to_string),
+        "subscript" => node
+            .child_by_field_name("value")
+            .and_then(|value| base_name(value, source)),
+        // Metaclass declarations and unpacking expressions are not bases.
+        "keyword_argument" | "list_splat" | "dictionary_splat" => None,
+        _ => None,
+    }
+}
+
+fn class_record_for_name(source: &str, class_name: &str) -> Option<ClassRecord> {
+    class_records(source)
+        .ok()?
+        .into_iter()
+        .find(|record| record.name == class_name)
 }
 
 /// Extract complete class information including all methods.
-///
-/// # Errors
-/// Returns an error when the operation cannot be completed.
 pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassInfo> {
     let mut parser = Parser::new();
     parser
@@ -128,7 +402,7 @@ pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassIn
         .context("Failed to parse Python source")?;
 
     let class_node = find_class_node(tree.root_node(), class_name, source_code.as_bytes())
-        .context(format!("Class '{class_name}' not found"))?;
+        .context(format!("Class '{}' not found", class_name))?;
 
     let docstring = extract_first_docstring(class_node, source_code.as_bytes());
 
@@ -152,15 +426,12 @@ pub fn extract_class_info(source_code: &str, class_name: &str) -> Result<ClassIn
         docstring,
         methods,
         base_classes,
-        line_start: class_node.start_position().row.saturating_add(1),
-        line_end: class_node.end_position().row.saturating_add(1),
+        line_start: class_node.start_position().row + 1,
+        line_end: class_node.end_position().row + 1,
     })
 }
 
 /// Extract a specific method from a class.
-///
-/// # Errors
-/// Returns an error when the operation cannot be completed.
 pub fn extract_specific_method(
     source_code: &str,
     class_name: &str,
@@ -172,14 +443,12 @@ pub fn extract_specific_method(
         .into_iter()
         .find(|m| m.name == method_name)
         .context(format!(
-            "Method '{method_name}' not found in class '{class_name}'"
+            "Method '{}' not found in class '{}'",
+            method_name, class_name
         ))
 }
 
 /// Search across an entire Python package.
-///
-/// # Errors
-/// Returns an error when the operation cannot be completed.
 pub fn search_package(
     package_path: &Path,
     pattern: &str,
@@ -196,7 +465,7 @@ pub fn search_package(
     for entry in WalkDir::new(&canonical_root)
         .follow_links(false)
         .into_iter()
-        .filter_map(std::result::Result::ok)
+        .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("py"))
     {
         let canonical_file = std::fs::canonicalize(entry.path())?;
@@ -216,7 +485,7 @@ pub fn search_package(
     // Process files in parallel
     let file_results: Vec<Vec<SearchResult>> = py_files
         .par_iter()
-        .filter_map(|file| search_file(file, &regex, search_mode).ok())
+        .filter_map(|file| search_file(file, &regex, &search_mode).ok())
         .collect();
 
     // Flatten and limit results
@@ -272,28 +541,25 @@ fn extract_method_info(
     // Extract docstring
     let docstring = extract_first_docstring(method_node, source);
 
-    // Check if async
     let is_async = method_node
-        .parent()
-        .and_then(|p| {
-            if p.kind() == "decorated_definition" {
-                p.children(&mut p.walk()).find(|c| c.kind() == "async")
-            } else {
-                None
-            }
-        })
-        .is_some();
+        .children(&mut method_node.walk())
+        .any(|child| child.kind() == "async");
 
     Some(MethodInfo {
         name,
         signature,
         docstring,
-        line_start: method_node.start_position().row.saturating_add(1),
-        line_end: method_node.end_position().row.saturating_add(1),
+        docstring_truncated: false,
+        source: Some(method_node.utf8_text(source).ok()?.to_string()),
+        line_start: method_node.start_position().row + 1,
+        line_end: method_node.end_position().row + 1,
         is_staticmethod: false,
         is_classmethod: false,
         is_property: false,
         is_async,
+        accessor: None,
+        origin: None,
+        inherited: false,
     })
 }
 
@@ -306,7 +572,7 @@ fn extract_decorated_method(
     let mut is_staticmethod = false;
     let mut is_classmethod = false;
     let mut is_property = false;
-    let mut is_async = false;
+    let mut accessor = None;
 
     let mut cursor = decorated_node.walk();
     let mut func_node = None;
@@ -319,13 +585,20 @@ fn extract_decorated_method(
                         is_staticmethod = true;
                     } else if decorator_text.contains("classmethod") {
                         is_classmethod = true;
-                    } else if decorator_text.contains("property") {
+                    }
+                    if decorator_text.trim() == "@property" {
                         is_property = true;
+                        accessor = Some("getter".to_string());
+                    } else if decorator_text.contains(".setter") {
+                        is_property = true;
+                        accessor = Some("setter".to_string());
+                    } else if decorator_text.contains(".deleter") {
+                        is_property = true;
+                        accessor = Some("deleter".to_string());
+                    } else if decorator_text.contains("overload") {
+                        accessor = Some("overload".to_string());
                     }
                 }
-            }
-            "async" => {
-                is_async = true;
             }
             "function_definition" => {
                 func_node = Some(child);
@@ -339,7 +612,10 @@ fn extract_decorated_method(
         method_info.is_staticmethod = is_staticmethod;
         method_info.is_classmethod = is_classmethod;
         method_info.is_property = is_property;
-        method_info.is_async = is_async;
+        method_info.accessor = accessor;
+        method_info.source = decorated_node.utf8_text(source).ok().map(str::to_string);
+        method_info.line_start = decorated_node.start_position().row + 1;
+        method_info.line_end = decorated_node.end_position().row + 1;
         return Some(method_info);
     }
 
@@ -392,13 +668,18 @@ fn build_signature(func_node: Node, source: &[u8]) -> Option<String> {
         .map(|s| format!(" -> {}", s.trim_start_matches("->")))
         .unwrap_or_default();
 
-    Some(format!("{name}{params}{return_type}"))
+    let async_prefix = func_node
+        .children(&mut func_node.walk())
+        .any(|child| child.kind() == "async")
+        .then_some("async ")
+        .unwrap_or_default();
+    Some(format!("{async_prefix}{name}{params}{return_type}"))
 }
 
 fn search_file(
     file_path: &Path,
     pattern: &Regex,
-    search_mode: SearchMode,
+    search_mode: &SearchMode,
 ) -> Result<Vec<SearchResult>> {
     crate::doc_engine::finder::ensure_source_file_size(file_path)?;
     let source_code = std::fs::read_to_string(file_path)?;
@@ -429,7 +710,7 @@ fn search_node(
     node: Node,
     source: &[u8],
     pattern: &Regex,
-    search_mode: SearchMode,
+    search_mode: &SearchMode,
     file_path: &Path,
     current_class: Option<&str>,
     results: &mut Vec<SearchResult>,
@@ -450,7 +731,7 @@ fn search_node(
                             class_name: None,
                             signature: None,
                             docstring,
-                            line_number: node.start_position().row.saturating_add(1),
+                            line_number: node.start_position().row + 1,
                         });
                     }
 
@@ -483,13 +764,27 @@ fn search_node(
                     if let Ok(func_name) = name_node.utf8_text(source) {
                         let should_include = match search_mode {
                             SearchMode::Name => pattern.is_match(func_name),
-                            SearchMode::Signature => build_signature(func_node, source)
-                                .is_some_and(|signature| pattern.is_match(&signature)),
-                            SearchMode::Docstring => extract_first_docstring(func_node, source)
-                                .is_some_and(|docstring| pattern.is_match(&docstring)),
-                            SearchMode::FullText => func_node
-                                .utf8_text(source)
-                                .is_ok_and(|full_text| pattern.is_match(full_text)),
+                            SearchMode::Signature => {
+                                if let Some(sig) = build_signature(func_node, source) {
+                                    pattern.is_match(&sig)
+                                } else {
+                                    false
+                                }
+                            }
+                            SearchMode::Docstring => {
+                                if let Some(doc) = extract_first_docstring(func_node, source) {
+                                    pattern.is_match(&doc)
+                                } else {
+                                    false
+                                }
+                            }
+                            SearchMode::FullText => {
+                                if let Ok(full_text) = func_node.utf8_text(source) {
+                                    pattern.is_match(full_text)
+                                } else {
+                                    false
+                                }
+                            }
                         };
 
                         if should_include {
@@ -505,10 +800,10 @@ fn search_node(
                                 }
                                 .to_string(),
                                 item_name: func_name.to_string(),
-                                class_name: current_class.map(std::string::ToString::to_string),
+                                class_name: current_class.map(|s| s.to_string()),
                                 signature,
                                 docstring,
-                                line_number: func_node.start_position().row.saturating_add(1),
+                                line_number: func_node.start_position().row + 1,
                             });
                         }
                     }
@@ -537,11 +832,6 @@ fn search_node(
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "test assertions intentionally fail fast"
-    )]
-
     use super::*;
 
     #[test]
@@ -618,8 +908,113 @@ class Child(Parent):
     }
 
     #[test]
+    fn semantic_inheritance_is_complete_and_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.py");
+        std::fs::write(
+            &file,
+            r#"
+class Base:
+    def shared(self):
+        pass
+    def base_only(self):
+        pass
+
+class Child(Base):
+    def shared(self):
+        pass
+    def child_only(self):
+        pass
+"#,
+        )
+        .unwrap();
+
+        let listing =
+            extract_class_methods_with_inheritance(dir.path(), &file, "Child", false, true)
+                .unwrap();
+        let names = listing
+            .methods
+            .iter()
+            .map(|method| method.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["shared", "child_only", "base_only"]);
+        assert!(!listing.methods[0].inherited);
+        assert!(listing.methods[2].inherited);
+        assert_eq!(listing.methods[2].origin.as_deref(), Some("Base"));
+        assert!(listing.unresolved_bases.is_empty());
+    }
+
+    #[test]
+    fn property_accessors_are_complete_and_compact_when_requested() {
+        let source = r#"
+class Supply:
+    @property
+    def voltage(self):
+        return self._voltage
+
+    @voltage.setter
+    def voltage(self, value):
+        self._voltage = value
+"#;
+
+        let methods = extract_class_methods(source, "Supply", false).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].accessor.as_deref(), Some("getter"));
+        assert_eq!(methods[1].accessor.as_deref(), Some("setter"));
+        assert_ne!(methods[0].line_start, methods[1].line_start);
+        assert!(methods[0]
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("@property")));
+
+        let compact = methods[0].clone().without_source();
+        assert!(!serde_json::to_value(compact)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("source"));
+    }
+
+    #[test]
+    fn subscripted_bases_and_async_methods_are_reported_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generic.py");
+        std::fs::write(
+            &file,
+            r#"
+class Base:
+    async def inherited(self):
+        return 1
+
+class Child(Base[int]):
+    async def own(self):
+        return 2
+"#,
+        )
+        .unwrap();
+
+        let listing =
+            extract_class_methods_with_inheritance(dir.path(), &file, "Child", false, true)
+                .unwrap();
+        let own = listing
+            .methods
+            .iter()
+            .find(|method| method.name == "own")
+            .unwrap();
+        let inherited = listing
+            .methods
+            .iter()
+            .find(|method| method.name == "inherited")
+            .unwrap();
+        assert!(own.is_async);
+        assert!(own.signature.starts_with("async own("));
+        assert!(inherited.inherited);
+        assert!(listing.unresolved_bases.is_empty());
+    }
+
+    #[test]
     fn test_search_by_name() {
-        let source = r"
+        let source = r#"
 def find_user(user_id):
     pass
 
@@ -628,7 +1023,7 @@ def find_product(product_id):
 
 def delete_user(user_id):
     pass
-";
+"#;
 
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_file = temp_dir.path().join("test_search.py");

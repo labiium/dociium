@@ -1921,7 +1921,7 @@ impl RustDocsMcpServer {
             package_name,
             item_path,
             include_private,
-            include_inherited: _,
+            include_inherited,
             limit,
             context_path,
         } = params.0;
@@ -1941,7 +1941,13 @@ impl RustDocsMcpServer {
 
         let context = self.engine.resolve_context_dir(context_path.as_deref());
 
-        let mut methods = self
+        if limit.is_some_and(|value| value == 0 || value > 100) {
+            return Err(ErrorData::invalid_params(
+                "limit must be between 1 and 100",
+                None,
+            ));
+        }
+        let listing = self
             .engine
             .python_processor
             .list_class_methods(
@@ -1950,25 +1956,23 @@ impl RustDocsMcpServer {
                 relative_path,
                 class_name,
                 include_private.unwrap_or(false),
+                include_inherited.unwrap_or(false),
             )
             .await
             .map_err(|e| {
                 ErrorData::internal_error(format!("Failed to list methods for class '{class_name}' in '{package_name}': {e}. Verify the class exists at '{relative_path}'."), None)
             })?;
 
+        let mut methods = listing.methods;
         let total = methods.len();
-        if limit.is_some_and(|value| value == 0 || value > 100) {
-            return Err(ErrorData::invalid_params(
-                "limit must be between 1 and 100",
-                None,
-            ));
-        }
         let cap = usize::try_from(limit.unwrap_or(10)).unwrap_or(usize::MAX);
         methods.truncate(cap);
 
         let result = json!({
             "total": total,
             "showing": methods.len(),
+            "include_inherited": include_inherited.unwrap_or(false),
+            "unresolved_bases": listing.unresolved_bases,
             "methods": methods,
         });
 
