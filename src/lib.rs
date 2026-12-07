@@ -4,10 +4,11 @@
 //! including parameter types and the main server implementation.
 
 pub use crate::server::{
-    CrateInfoParams, GetImplementationParams, GetItemDocParams, ImplementationLanguage,
-    ImportInput, ListImplsForTypeParams, ListTraitImplsParams, PythonLanguage, ReadLanguage,
-    ReadParams, RustDocsMcpServer, SearchCratesParams, SearchLanguage, SearchParams,
-    SearchSymbolsParams, SemanticSearchParams, SourceSnippetParams, ToolConfig,
+    resolve_tool_config, ComponentProfile, CrateInfoParams, GetImplementationParams,
+    GetItemDocParams, ImplementationLanguage, ImportInput, LanguageProfileManifest,
+    ListImplsForTypeParams, ListTraitImplsParams, PythonLanguage, ReadLanguage, ReadParams,
+    RustDocsMcpServer, SearchCratesParams, SearchLanguage, SearchParams, SearchSymbolsParams,
+    SemanticSearchParams, SourceSnippetParams, ToolConfig, ToolConfigFlags,
 };
 
 // Re-export commonly used dependencies for tests

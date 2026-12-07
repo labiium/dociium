@@ -310,6 +310,27 @@ export DOC_PYTHON_PACKAGE_PATH_requests=/custom/path/to/requests
 export DOC_NODE_PACKAGE_PATH_express=/custom/path/to/express
 ```
 
+### Mesurii Bench profile
+
+The production Bench profile enables every supported documentation and
+indexing handler. It is the default, and can be selected explicitly with
+`DOCIIUM_LANGUAGE_MODE=all`:
+
+```bash
+DOCIIUM_LANGUAGE_MODE=all dociium stdio
+dociium profile
+```
+
+`dociium profile` prints the configured component profile using the same
+resolver as the MCP server. The live MCP/admin profile is versioned as
+`mesurii.component-profile.v1` and contains the effective mode, supported
+languages (`rust`, `python`, and `node`), indexing handlers, readiness, gates,
+and `approval_required: false`. A full `all` configuration is named
+`mesurii-bench`; legacy single-language configurations are named
+`dociium-language`. The manifest describes runtime capabilities; it is not an
+authorization allowlist. Existing `rust`, `python`, and `node` single-language
+modes remain available for local deployments.
+
 ### HTTP Server Mode
 
 Run as HTTP server instead of stdio:

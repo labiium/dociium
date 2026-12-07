@@ -7,7 +7,9 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{anyhow, Context, Result};
 use axum::Router;
 use clap::{Parser, Subcommand};
-use dociium::{doc_engine::DocEngine, RustDocsMcpServer, ToolConfig};
+use dociium::{
+    doc_engine::DocEngine, resolve_tool_config, RustDocsMcpServer, ToolConfig, ToolConfigFlags,
+};
 use rmcp::{
     transport::{
         stdio, streamable_http_server::session::local::LocalSessionManager,
@@ -139,6 +141,10 @@ enum Commands {
 
     /// Print the resolved cache directory and exit
     PrintCacheDir,
+
+    /// Print the machine-readable Mesurii Bench language profile and exit
+    #[command(name = "profile", alias = "print-profile")]
+    Profile,
 
     // ===== Rust Documentation Tools =====
     /// Search for crates on crates.io
@@ -366,59 +372,6 @@ fn resolve_cache_dir(cli: &Cli) -> PathBuf {
     PathBuf::from(".").join(".dociium-cache")
 }
 
-#[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the value mirrors independent command-line feature flags"
-)]
-struct ToolConfigFlags {
-    rust_only: bool,
-    python_only: bool,
-    node_only: bool,
-    no_rust: bool,
-    no_python: bool,
-    no_node: bool,
-    no_cache: bool,
-}
-
-fn build_tool_config(flags: ToolConfigFlags) -> Result<ToolConfig> {
-    // Check for conflicting flags
-    let exclusive_count = [flags.rust_only, flags.python_only, flags.node_only]
-        .iter()
-        .filter(|&&x| x)
-        .count();
-
-    if exclusive_count > 1 {
-        return Err(anyhow!(
-            "Cannot use multiple --*-only flags simultaneously (use at most one of --rust-only, --python-only, --node-only)"
-        ));
-    }
-
-    // Build config based on flags
-    let mut config = if flags.rust_only {
-        ToolConfig::rust_only()
-    } else if flags.python_only {
-        ToolConfig::python_only()
-    } else if flags.node_only {
-        ToolConfig::node_only()
-    } else {
-        ToolConfig::all()
-    };
-
-    // Apply disablement flags.
-    config = config.apply_disables(
-        flags.no_rust,
-        flags.no_python,
-        flags.no_node,
-        flags.no_cache,
-    );
-
-    // Validate that at least one tool category is enabled
-    config.validate()?;
-
-    Ok(config)
-}
-
 fn setup_logging(cli: &Cli) -> Result<()> {
     let env_filter = if std::env::var_os("RUST_LOG").is_some() {
         EnvFilter::try_from_default_env()?
@@ -458,6 +411,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if matches!(cli.command, Commands::Profile) {
+        let profile = resolve_tool_config(ToolConfigFlags::default())?.component_profile();
+        println!("{}", serde_json::to_string_pretty(&profile)?);
+        return Ok(());
+    }
+
     setup_logging(&cli)?;
 
     let cache_dir = resolve_cache_dir(&cli);
@@ -473,7 +432,7 @@ async fn main() -> Result<()> {
             no_node,
             no_cache,
         } => {
-            let config = build_tool_config(ToolConfigFlags {
+            let config = resolve_tool_config(ToolConfigFlags {
                 rust_only,
                 python_only,
                 node_only,
@@ -497,7 +456,7 @@ async fn main() -> Result<()> {
             no_node,
             no_cache,
         } => {
-            let config = build_tool_config(ToolConfigFlags {
+            let config = resolve_tool_config(ToolConfigFlags {
                 rust_only,
                 python_only,
                 node_only,
@@ -508,7 +467,7 @@ async fn main() -> Result<()> {
             })?;
             run_http_server(&cache_dir, &listen, &path, stateless, keep_alive, config).await
         }
-        Commands::PrintCacheDir => Ok(()),
+        Commands::PrintCacheDir | Commands::Profile => Ok(()),
 
         // Delegate all tool commands to cli_tools module
         cmd => {
